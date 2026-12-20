@@ -1,0 +1,227 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub tdl: String,
+    pub namespace: String,
+    pub ffmpeg: String,
+    pub ffprobe: String,
+    pub flame: String,
+    pub threads: u32,
+    pub parallel: u32,
+    pub split_size: u32,
+    pub bitrate: u32,
+    pub use_forumclone: bool,
+    pub recent_limit: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            tdl: "tdl.exe".into(), namespace: "default".into(),
+            ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(),
+            flame: "flame.exe".into(), threads: 4, parallel: 1,
+            split_size: 4, bitrate: 128, use_forumclone: true, recent_limit: 200,
+        }
+    }
+}
+
+impl Settings {
+    pub fn normalize(&mut self) {
+        self.threads = self.threads.clamp(1, 32);
+        self.parallel = self.parallel.clamp(1, 8);
+        self.recent_limit = self.recent_limit.clamp(10, 5000);
+        if ![2, 4].contains(&self.split_size) { self.split_size = 4; }
+        if ![64, 80, 96, 112, 128, 160, 192, 224, 256, 320].contains(&self.bitrate) {
+            self.bitrate = 128;
+        }
+        if self.namespace.trim().is_empty() { self.namespace = "default".into(); }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Chat {
+    pub id: i64,
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub visible_name: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub topics: Vec<Topic>,
+}
+impl Chat {
+    pub fn name(&self) -> String {
+        if !self.visible_name.is_empty() { self.visible_name.clone() }
+        else if !self.username.is_empty() { format!("@{}", self.username) }
+        else { self.id.to_string() }
+    }
+}
+#[derive(Clone, Debug, Deserialize)]
+pub struct Topic {
+    pub id: i64,
+    pub title: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Destination {
+    pub chat: i64,
+    pub topic: Option<i64>,
+    pub label: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RemoteFile {
+    pub id: i64,
+    #[serde(default)]
+    pub file: String,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Export {
+    pub id: i64,
+    pub messages: Vec<RemoteFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Action {
+    Upload { files: Vec<PathBuf>, to: Destination },
+    Download { export: Export, folder: PathBuf, from: String },
+    Probe { file: PathBuf },
+    Convert { file: PathBuf, folder: PathBuf },
+    Forward { from: Destination, to: Destination },
+}
+impl Action {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Upload { files, to } => format!("Upload {} file(s) → {}", files.len(), to.label),
+            Self::Download { export, folder, from } => format!("Download {} file(s) · {} → {}", export.messages.len(), from, folder.display()),
+            Self::Probe { file } => format!("Inspect {}", filename(file)),
+            Self::Convert { file, .. } => format!("FLAME · {}", filename(file)),
+            Self::Forward { from, to } => format!("Copy media · {} → {}", from.label, to.label),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Status { Pending, Running, Done, Failed, Review }
+impl Status {
+    pub fn name(self) -> &'static str {
+        match self { Self::Pending => "Queued", Self::Running => "Running", Self::Done => "Done",
+            Self::Failed => "Failed", Self::Review => "Check destination" }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Job {
+    pub id: u64,
+    pub action: Action,
+    pub settings: Settings,
+    pub status: Status,
+    #[serde(default)]
+    pub detail: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub settings: Settings,
+    pub jobs: Vec<Job>,
+    pub next_id: u64,
+    pub local_paths: Vec<PathBuf>,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self { settings: Settings::default(), jobs: vec![], next_id: 1,
+            local_paths: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))] }
+    }
+}
+
+pub fn data_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA") { return PathBuf::from(dir).join("Enricher"); }
+    if let Some(dir) = std::env::var_os("XDG_DATA_HOME") { return PathBuf::from(dir).join("enricher"); }
+    if let Some(home) = std::env::var_os("HOME") { return PathBuf::from(home).join(".local/share/enricher"); }
+    PathBuf::from(".enricher")
+}
+
+pub struct Store { pub root: PathBuf, _lock: File }
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true)
+            .open(root.join("session.lock")).map_err(|e| e.to_string())?;
+        fs2::FileExt::try_lock_exclusive(&lock)
+            .map_err(|_| "Another Enricher instance uses this workspace. Close it first.".to_owned())?;
+        Ok(Self { root, _lock: lock })
+    }
+    pub fn load(&self) -> Result<State, String> {
+        let path = self.root.join("state.json");
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let mut s: State = serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("Cannot read {}: {e}. Original left unchanged.", path.display()))?;
+                s.settings.normalize();
+                if s.local_paths.is_empty() { s.local_paths = State::default().local_paths; }
+                s.next_id = s.next_id.max(s.jobs.iter().map(|j| j.id.saturating_add(1)).max().unwrap_or(1));
+                for j in &mut s.jobs {
+                    j.settings.normalize();
+                    if j.status == Status::Running {
+                        j.status = Status::Review;
+                        j.detail = "Previous run stopped while active. Check results before retrying.".into();
+                    }
+                }
+                Ok(s)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(State::default()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+    pub fn save(&self, state: &State) -> Result<(), String> {
+        let mut temp = tempfile::NamedTempFile::new_in(&self.root).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut temp, state).map_err(|e| e.to_string())?;
+        temp.flush().map_err(|e| e.to_string())?;
+        temp.as_file().sync_all().map_err(|e| e.to_string())?;
+        temp.persist(self.root.join("state.json")).map_err(|e| e.error.to_string())?;
+        Ok(())
+    }
+}
+
+pub fn filename(p: &Path) -> String {
+    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+}
+pub fn bytes(n: u64) -> String {
+    if n < 1024 { format!("{n} B") }
+    else if n < 1024 * 1024 { format!("{:.1} KiB", n as f64 / 1024.0) }
+    else if n < 1024 * 1024 * 1024 { format!("{:.1} MiB", n as f64 / 1048576.0) }
+    else { format!("{:.2} GiB", n as f64 / 1073741824.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interrupted_queue_requires_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().into()).unwrap();
+        let mut s = State::default();
+        s.jobs.push(Job { id: 8, action: Action::Probe { file: "x.flac".into() },
+            settings: s.settings.clone(), status: Status::Running, detail: String::new() });
+        store.save(&s).unwrap();
+        let restored = store.load().unwrap();
+        assert_eq!(restored.jobs[0].status, Status::Review);
+        assert_eq!(restored.next_id, 9);
+        assert!(Store::open(dir.path().into()).is_err());
+    }
+    #[test]
+    fn tdl_export_keeps_fields_for_download() {
+        let ex: Export = serde_json::from_str(r#"{"id":123,"messages":[{"id":40,"file":"Música.flac","type":"document","date":1234}]}"#).unwrap();
+        assert_eq!(ex.messages[0].file, "Música.flac");
+        assert_eq!(ex.messages[0].other["type"], "document");
+        assert_eq!(serde_json::to_value(ex).unwrap()["messages"][0]["id"], 40);
+    }
+}
