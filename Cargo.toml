@@ -1,6 +1,6 @@
 [package]
 name = "enricher"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Desktop workspace for personal Telegram media libraries"
 
@@ -11,6 +11,8 @@ serde_json = "1"
 tempfile = "3"
 fs2 = "0.4"
 rfd = "0.15"
+ureq = { version = "=2.12.1", default-features = false, features = ["tls"] }
+sha2 = "0.10"
 
 [profile.release]
 opt-level = 3

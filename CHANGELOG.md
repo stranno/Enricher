@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Add persistent drive and Telegram navigation trees, chat/topic IDs, breadcrumbs, directories and configurable recursive uploads, and original-only folder-to-topic uploads.
+- Automatically prepare validated FLAC + FLAME MP3 pairs for the music upload profile; existing MP3 is not re-encoded and other formats are untouched.
+- Fill missing metadata, genres, artwork and lyrics from MusicBrainz, Cover Art Archive and LRCLIB with strict matching, bounded requests and a small in-memory cover cache.
+- Calculate track ReplayGain and peaks independently, write shared recording IDs, and support local enriched exports.
+- Add configurable NTP, reconnect/read timeouts, cancellation of read-only queries, live diagnostics, and ForumClone upload progress.
+
 ## 0.1.0
 
 - Initial native Rust/egui desktop application and Windows build workflow.

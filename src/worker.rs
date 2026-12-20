@@ -1,10 +1,12 @@
 use crate::model::*;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
 use std::thread;
 
 pub enum Work {
@@ -21,18 +23,25 @@ pub enum Outcome {
 }
 pub enum Event {
     Log(String),
+    Batch { total: u64 },
+    Progress { name: String, current: u64, total: u64 },
+    Confirmed { name: String },
     Done(Result<Outcome, String>),
 }
 
-pub fn start(work: Work, tx: Sender<Event>, ctx: eframe::egui::Context) {
+pub fn start(work: Work, tx: Sender<Event>, ctx: eframe::egui::Context) -> Arc<AtomicBool> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let token = cancel.clone();
     thread::spawn(move || {
-        let result = execute(work, &tx, &ctx);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(work, &tx, &ctx, &token)))
+            .unwrap_or_else(|_| Err("Worker stopped unexpectedly. Check results before retrying.".into()));
         let _ = tx.send(Event::Done(result));
         ctx.request_repaint();
     });
+    cancel
 }
 
-fn exe(program: &str) -> Result<Command, String> {
+pub(crate) fn exe(program: &str) -> Result<Command, String> {
     let program = program.trim();
     if program.is_empty() { return Err("Executable is not configured".into()); }
     let ext = Path::new(program).extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -51,7 +60,9 @@ fn exe(program: &str) -> Result<Command, String> {
 
 fn tdl(s: &Settings) -> Result<Command, String> {
     let mut c = exe(&s.tdl)?;
-    c.args(["-n", &s.namespace]);
+    c.args(["-n", &s.namespace, "--reconnect-timeout"]).arg(format!("{}s", s.reconnect_secs));
+    if !s.ntp.is_empty() { c.args(["--ntp", &s.ntp]); }
+    if s.tdl_debug { c.arg("--debug"); }
     Ok(c)
 }
 fn target_args(c: &mut Command, target: &Destination) {
@@ -82,12 +93,12 @@ fn tail(s: &str, max_chars: usize) -> String {
     s[start..].to_owned()
 }
 
-fn log(tx: &Sender<Event>, ctx: &eframe::egui::Context, message: impl Into<String>) {
+pub(crate) fn log(tx: &Sender<Event>, ctx: &eframe::egui::Context, message: impl Into<String>) {
     let _ = tx.send(Event::Log(message.into()));
     ctx.request_repaint();
 }
 
-fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
+pub(crate) fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
     let program = c.get_program().to_string_lossy().into_owned();
     log(tx, ctx, format!("\nRunning {program}\n"));
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
@@ -104,7 +115,18 @@ fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) ->
                 bytes.clear();
                 match reader.read_until(b'\n', &mut bytes) {
                     Ok(0) | Err(_) => break,
-                    Ok(_) => log(&tx, &ctx, String::from_utf8_lossy(&bytes).replace('\r', "\n")),
+                    Ok(_) => {
+                        let decoded = String::from_utf8_lossy(&bytes).replace('\r', "\n");
+                        for line in decoded.lines() {
+                            if let Some((name, current, total)) = parse_progress(line) {
+                                let _ = tx.send(Event::Progress { name, current, total });
+                            }
+                            if let Some(name) = parse_confirmation(line) {
+                                let _ = tx.send(Event::Confirmed { name });
+                            }
+                        }
+                        log(&tx, &ctx, decoded);
+                    },
                 }
             }
         })
@@ -118,7 +140,7 @@ fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) ->
     if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}. See the activity log.")) }
 }
 
-fn probe(s: &Settings, file: &Path) -> Result<serde_json::Value, String> {
+pub(crate) fn probe(s: &Settings, file: &Path) -> Result<serde_json::Value, String> {
     let mut c = exe(&s.ffprobe)?;
     c.args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"]).arg(file);
     serde_json::from_slice(&checked(&mut c)?).map_err(|e| format!("Invalid FFprobe JSON: {e}"))
@@ -190,12 +212,12 @@ fn convert(s: &Settings, file: &Path, folder: &Path, tx: &Sender<Event>, ctx: &e
     Ok(format!("Created {}", final_path.display()))
 }
 
-fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<Outcome, String> {
+fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: &AtomicBool) -> Result<Outcome, String> {
     match work {
         Work::Chats(s) => {
             let mut c = tdl(&s)?;
             c.args(["chat", "ls", "-o", "json"]);
-            let stdout = checked(&mut c)?;
+            let stdout = query(&mut c, &s, tx, ctx, cancel, true)?;
             let mut chats: Vec<Chat> = serde_json::from_slice(&stdout).map_err(|e| format!("TDL chat JSON: {e}; check TDL version and session. Output: {}", tail(&String::from_utf8_lossy(&stdout), 1500)))?;
             chats.retain(|c| c.kind == "channel" || c.kind == "group");
             chats.sort_by_key(|chat| chat.name().to_lowercase());
@@ -207,7 +229,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Resul
             let mut c = tdl(&settings)?;
             c.args(["chat", "export", "-T", "last", "-i", &settings.recent_limit.to_string(), "-o"]).arg(&path);
             target_args(&mut c, &target);
-            streamed(&mut c, tx, ctx)?;
+            query(&mut c, &settings, tx, ctx, cancel, false)?;
             let mut export: Export = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("TDL export JSON: {e}"))?;
             export.messages.retain(|m| !m.file.is_empty() && m.id > 0);
@@ -242,28 +264,49 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Resul
             let s = &j.settings;
             let detail = match &j.action {
                 Action::Upload { files, to } => {
-                    if files.is_empty() { return Err("Empty upload".into()); }
-                    for file in files { ensure_file(file)?; }
-                    // One TDL session process at a time; let that process manage its concurrency.
-                    // Windows has a command line size limit. Chunk conservatively, without changing destinations.
-                    for batch in upload_batches(files) {
-                        let mut c = tdl(s)?;
-                        if s.use_forumclone {
-                            c.args(["forumclone", "upload"]);
-                            target_args(&mut c, to);
-                            transfer_args(&mut c, s);
-                            c.arg("--split-size").arg(s.split_size.to_string()).arg("--apply");
-                            for file in batch { c.arg("-p").arg(file); }
-                        } else {
-                            c.arg("up");
-                            target_args(&mut c, to);
-                            transfer_args(&mut c, s);
-                            for file in batch { c.arg("-p").arg(csv_path(file)); }
-                        }
-                        streamed(&mut c, tx, ctx)?;
-                    }
+                    upload(s, files, to, tx, ctx)?;
                     format!("Sent {} file(s)", files.len())
                 }
+                Action::MusicUpload { file, to } => {
+                    let count = music_upload(s, file, to, tx, ctx)?;
+                    format!("Sent {} music variant(s) for {}", count, filename(file))
+                }
+                Action::FolderUpload { roots, to, recursive, music } => {
+                    let files = collect_files(roots, *recursive)?;
+                    let files = if *music { music_sources(files) } else { files };
+                    let total = files.len();
+                    if total == 0 { return Err("No files found in selected directories".into()); }
+                    log(tx, ctx, format!("Resolved directory selection: {total} file(s)\n"));
+                    let mut raw = Vec::new();
+                    let mut count = 0usize;
+                    for file in files {
+                        if *music && is_music(&file) {
+                            if !raw.is_empty() {
+                                upload(s, &raw, to, tx, ctx)?;
+                                count += raw.len();
+                                raw.clear();
+                            }
+                            count += music_upload(s, &file, to, tx, ctx)?;
+                        } else { raw.push(file); }
+                    }
+                    if !raw.is_empty() {
+                        upload(s, &raw, to, tx, ctx)?;
+                        count += raw.len();
+                    }
+                    format!("Sent {count} file(s) from {total} sources")
+                }
+                Action::FolderTopics { root, to, recursive } => {
+                    if !root.is_dir() { return Err("Folder no longer exists".into()); }
+                    let mut c = tdl(s)?;
+                    c.args(["forumclone", "upload", "-c"]).arg(to.chat.to_string()).arg("-p").arg(root)
+                        .args(["--folders-as-topics", "--split-size"]).arg(s.split_size.to_string());
+                    if !recursive { c.arg("--no-recursive"); }
+                    transfer_args(&mut c, s);
+                    c.arg("--apply");
+                    streamed(&mut c, tx, ctx)?;
+                    "Folder-to-topic upload completed (original files)".into()
+                }
+                Action::Enrich { file, folder } => crate::music::export(s, file, folder, tx, ctx)?,
                 Action::Download { export, folder, .. } => {
                     if export.messages.is_empty() { return Err("Empty download".into()); }
                     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
@@ -315,6 +358,159 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Resul
     }
 }
 
+fn upload(s: &Settings, files: &[PathBuf], to: &Destination, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
+    if files.is_empty() { return Err("Empty upload".into()); }
+    for file in files { ensure_file(file)?; }
+    for batch in upload_batches(files) {
+        let total = batch.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
+        // Repeated basenames cannot be safely aggregated by the human-readable progress lines.
+        let unique: std::collections::BTreeSet<_> = batch.iter().map(|p| filename(p).to_lowercase()).collect();
+        let _ = tx.send(Event::Batch { total: if unique.len() == batch.len() { total } else { 0 } });
+        let mut c = tdl(s)?;
+        if s.use_forumclone {
+            c.args(["forumclone", "upload"]);
+            target_args(&mut c, to);
+            transfer_args(&mut c, s);
+            c.arg("--split-size").arg(s.split_size.to_string()).arg("--apply");
+            for file in batch { c.arg("-p").arg(file); }
+        } else {
+            c.arg("up");
+            target_args(&mut c, to);
+            transfer_args(&mut c, s);
+            for file in batch { c.arg("-p").arg(csv_path(file)); }
+        }
+        streamed(&mut c, tx, ctx)?;
+    }
+    Ok(())
+}
+
+fn music_upload(s: &Settings, file: &Path, to: &Destination, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<usize, String> {
+    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+    // Prepare and validate the entire pair before the first byte is uploaded.
+    let files = crate::music::prepare(s, file, tmp.path(), tx, ctx)?;
+    upload(s, &files, to, tx, ctx)?;
+    Ok(files.len())
+}
+
+fn is_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() { return true; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Do not traverse junctions/reparse points in a recursive directory upload.
+        if meta.file_attributes() & 0x400 != 0 { return true; }
+    }
+    false
+}
+
+fn collect_files(roots: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, String> {
+    let mut files = std::collections::BTreeSet::new();
+    let mut stack: Vec<(PathBuf, usize)> = roots.iter().cloned().map(|p| (p, 0)).collect();
+    while let Some((path, depth)) = stack.pop() {
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if is_reparse(&meta) { continue; }
+        if meta.is_file() {
+            if meta.len() == 0 { return Err(format!("Empty file: {}", path.display())); }
+            files.insert(path);
+        } else if meta.is_dir() && (depth == 0 || recursive) {
+            if depth >= 64 { return Err("Folder depth exceeds 64".into()); }
+            for item in fs::read_dir(&path).map_err(|e| format!("{}: {e}", path.display()))? {
+                let item = item.map_err(|e| e.to_string())?;
+                stack.push((item.path(), depth + 1));
+            }
+        }
+        if files.len() > 100_000 || stack.len() > 100_000 { return Err("Directory selection exceeds 100,000 items".into()); }
+    }
+    Ok(files.into_iter().collect())
+}
+
+fn parse_progress(line: &str) -> Option<(String, u64, u64)> {
+    let line = line.trim();
+    let (left, range) = line.rsplit_once(" (")?;
+    let range = range.strip_suffix(" bytes)")?;
+    let (current, total) = range.split_once('/')?;
+    let (name, percent) = left.rsplit_once(": ")?;
+    let _ = percent.strip_suffix('%')?.parse::<f64>().ok()?;
+    let total: u64 = total.parse().ok()?;
+    let current: u64 = current.parse().ok()?;
+    if total == 0 || current > total || name.is_empty() { return None; }
+    Some((name.to_owned(), current, total))
+}
+fn parse_confirmation(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix("Sent \"")?;
+    let (name, _) = rest.rsplit_once("\" -> ")?;
+    Some(name.to_owned())
+}
+
+fn connection_error(error: &str) -> String {
+    if error.contains("retry limit reached") || error.contains("initConnection") {
+        format!("Telegram MTProto connection failed. Check Windows date/time, NTP, connectivity and namespace.\n{error}")
+    } else { error.to_owned() }
+}
+
+// Only read-only TDL operations use this cancellable watchdog. Never kill a write process
+// automatically, since Telegram may have accepted files before the process acknowledges them.
+fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
+    cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String>
+{
+    log(tx, ctx, format!("Reading Telegram · session {} · NTP {} · timeout {}s\n",
+        s.namespace, if s.ntp.is_empty() { "system clock" } else { &s.ntp }, s.query_secs));
+    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+        .map_err(|e| format!("Cannot start TDL: {e}"))?;
+    let stdout = child.stdout.take().ok_or("Missing TDL stdout")?;
+    let stderr = child.stderr.take().ok_or("Missing TDL stderr")?;
+    fn drain<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, show: bool)
+        -> thread::JoinHandle<Result<Vec<u8>, String>> {
+        thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(r);
+            let mut all = Vec::new();
+            let mut line = Vec::new();
+            let mut too_large = false;
+            loop {
+                line.clear();
+                let n = reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+                if n == 0 { break; }
+                if all.len() + n <= 64 * 1024 * 1024 { all.extend_from_slice(&line); } else { too_large = true; }
+                if show { log(&tx, &ctx, String::from_utf8_lossy(&line).replace('\r', "\n")); }
+            }
+            if too_large { Err("TDL output exceeded 64 MiB limit".into()) } else { Ok(all) }
+        })
+    }
+    let a = drain(stdout, tx.clone(), ctx.clone(), !capture_json);
+    let b = drain(stderr, tx.clone(), ctx.clone(), true);
+    let started = Instant::now();
+    let mut reason = None;
+    let mut last_heartbeat = 0;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => { let _ = child.kill(); let _ = child.wait(); break Err(e.to_string()); }
+        }
+        let elapsed = started.elapsed().as_secs();
+        if cancel.load(Ordering::Relaxed) || elapsed >= s.query_secs as u64 {
+            reason = Some(if cancel.load(Ordering::Relaxed) { "Read-only query cancelled" } else { "Read-only query timed out" });
+            let _ = child.kill();
+            break child.wait().map_err(|e| e.to_string());
+        }
+        if elapsed >= last_heartbeat + 5 {
+            last_heartbeat = elapsed;
+            log(tx, ctx, format!("Still querying Telegram ({elapsed}s)\n"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    let stdout = a.join().map_err(|_| "TDL stdout reader failed")??;
+    let stderr = b.join().map_err(|_| "TDL stderr reader failed")??;
+    if let Some(reason) = reason { return Err(reason.into()); }
+    let status = status?;
+    if !status.success() {
+        let detail = if stderr.is_empty() { &stdout } else { &stderr };
+        return Err(connection_error(&format!("TDL exited with {status}\n{}", tail(&String::from_utf8_lossy(detail), 4000))));
+    }
+    log(tx, ctx, format!("TDL response: {} bytes in {:.2}s\n", stdout.len(), started.elapsed().as_secs_f64()));
+    Ok(stdout)
+}
+
 fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
     let mut result = Vec::new();
     let mut start = 0;
@@ -335,6 +531,21 @@ fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forumclone_progress_parser_matches_real_output() {
+        assert_eq!(parse_progress("  100_6389.JPG: 86.1% (524288/609232 bytes)"), Some(("100_6389.JPG".into(), 524288, 609232)));
+        assert_eq!(parse_confirmation(r#"Sent "100_6389.JPG" -> topic 1"#), Some("100_6389.JPG".into()));
+        assert!(parse_progress("bad: 10% (900/2 bytes)").is_none());
+    }
+    #[test]
+    fn folder_selection_recursion_is_explicit() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.mp3"), b"a").unwrap();
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        fs::write(dir.path().join("sub").join("b.flac"), b"b").unwrap();
+        assert_eq!(collect_files(&[dir.path().to_path_buf()], false).unwrap().len(), 1);
+        assert_eq!(collect_files(&[dir.path().to_path_buf()], true).unwrap().len(), 2);
+    }
     #[test]
     fn chunks_preserve_paths_and_order() {
         let files = (0..1000).map(|i| PathBuf::from(format!("D:/music/{i}-{}.flac", "x".repeat(90)))).collect::<Vec<_>>();

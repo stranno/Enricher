@@ -18,6 +18,17 @@ pub struct Settings {
     pub bitrate: u32,
     pub use_forumclone: bool,
     pub recent_limit: u32,
+    pub ntp: String,
+    pub reconnect_secs: u32,
+    pub query_secs: u32,
+    pub tdl_debug: bool,
+    pub auto_music: bool,
+    pub online_tags: bool,
+    pub online_art: bool,
+    pub online_lyrics: bool,
+    pub replay_gain: bool,
+    pub recursive: bool,
+    pub auto_browse: bool,
 }
 
 impl Default for Settings {
@@ -27,6 +38,9 @@ impl Default for Settings {
             ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(),
             flame: "flame.exe".into(), threads: 4, parallel: 1,
             split_size: 4, bitrate: 128, use_forumclone: true, recent_limit: 200,
+            ntp: "pool.ntp.org".into(), reconnect_secs: 60, query_secs: 180, tdl_debug: false,
+            auto_music: true, online_tags: true, online_art: true, online_lyrics: true,
+            replay_gain: true, recursive: true, auto_browse: true,
         }
     }
 }
@@ -36,6 +50,9 @@ impl Settings {
         self.threads = self.threads.clamp(1, 32);
         self.parallel = self.parallel.clamp(1, 8);
         self.recent_limit = self.recent_limit.clamp(10, 5000);
+        self.reconnect_secs = self.reconnect_secs.clamp(10, 600);
+        self.query_secs = self.query_secs.clamp(15, 1800);
+        self.ntp = self.ntp.trim().to_owned();
         if ![2, 4].contains(&self.split_size) { self.split_size = 4; }
         if ![64, 80, 96, 112, 128, 160, 192, 224, 256, 320].contains(&self.bitrate) {
             self.bitrate = 128;
@@ -91,6 +108,10 @@ pub struct Export {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Action {
     Upload { files: Vec<PathBuf>, to: Destination },
+    MusicUpload { file: PathBuf, to: Destination },
+    FolderUpload { roots: Vec<PathBuf>, to: Destination, recursive: bool, music: bool },
+    FolderTopics { root: PathBuf, to: Destination, recursive: bool },
+    Enrich { file: PathBuf, folder: PathBuf },
     Download { export: Export, folder: PathBuf, from: String },
     Probe { file: PathBuf },
     Convert { file: PathBuf, folder: PathBuf },
@@ -100,6 +121,10 @@ impl Action {
     pub fn label(&self) -> String {
         match self {
             Self::Upload { files, to } => format!("Upload {} file(s) → {}", files.len(), to.label),
+            Self::MusicUpload { file, to } => format!("Music · {} → {}", filename(file), to.label),
+            Self::FolderUpload { roots, to, .. } => format!("Upload {} selection(s) → {}", roots.len(), to.label),
+            Self::FolderTopics { root, to, .. } => format!("Folders → topics · {} → {}", filename(root), to.label),
+            Self::Enrich { file, .. } => format!("Enrich · {}", filename(file)),
             Self::Download { export, folder, from } => format!("Download {} file(s) · {} → {}", export.messages.len(), from, folder.display()),
             Self::Probe { file } => format!("Inspect {}", filename(file)),
             Self::Convert { file, .. } => format!("FLAME · {}", filename(file)),
@@ -127,6 +152,14 @@ pub struct Job {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteLocation {
+    pub chat: Option<i64>,
+    pub destination: Option<Destination>,
+    pub expanded: Vec<i64>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -134,11 +167,14 @@ pub struct State {
     pub jobs: Vec<Job>,
     pub next_id: u64,
     pub local_paths: Vec<PathBuf>,
+    pub local_expanded: Vec<Vec<PathBuf>>,
+    pub remote_locations: Vec<RemoteLocation>,
 }
 impl Default for State {
     fn default() -> Self {
         Self { settings: Settings::default(), jobs: vec![], next_id: 1,
-            local_paths: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))] }
+            local_paths: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))],
+            local_expanded: vec![], remote_locations: vec![] }
     }
 }
 
@@ -191,6 +227,22 @@ impl Store {
     }
 }
 
+pub fn is_music(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e|
+        ["flac", "mp3"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+}
+pub fn is_flac(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("flac"))
+}
+pub fn music_sources(files: Vec<PathBuf>) -> Vec<PathBuf> {
+    let identity = |p: &Path| (p.parent().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default(),
+        p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default());
+    let lossless: std::collections::BTreeSet<_> = files.iter().filter(|p| is_flac(p)).map(|p| identity(p)).collect();
+    files.into_iter().filter(|p| {
+        let mp3 = p.extension().and_then(|e| e.to_str()).is_some_and(|v| v.eq_ignore_ascii_case("mp3"));
+        !mp3 || !lossless.contains(&identity(p))
+    }).collect()
+}
 pub fn filename(p: &Path) -> String {
     p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
 }
@@ -216,6 +268,19 @@ mod tests {
         assert_eq!(restored.jobs[0].status, Status::Review);
         assert_eq!(restored.next_id, 9);
         assert!(Store::open(dir.path().into()).is_err());
+    }
+    #[test]
+    fn old_settings_get_music_defaults() {
+        let s: Settings = serde_json::from_str(r#"{"namespace":"default","bitrate":192}"#).unwrap();
+        assert_eq!(s.bitrate, 192);
+        assert!(s.auto_music);
+        assert_eq!(s.ntp, "pool.ntp.org");
+    }
+    #[test]
+    fn companion_selection_does_not_send_duplicate_mp3() {
+        let files = vec![PathBuf::from("a/Song.FLAC"), PathBuf::from("a/Song.mp3"), PathBuf::from("b/Song.mp3"), PathBuf::from("a/other.ogg")];
+        let result = music_sources(files);
+        assert_eq!(result, vec![PathBuf::from("a/Song.FLAC"), PathBuf::from("b/Song.mp3"), PathBuf::from("a/other.ogg")]);
     }
     #[test]
     fn tdl_export_keeps_fields_for_download() {

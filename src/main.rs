@@ -1,14 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod model;
+mod music;
 mod worker;
 
 use eframe::egui::{self, Color32, RichText};
 use model::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::time::Instant;
 use worker::{Event, Outcome, Work};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -27,13 +30,44 @@ struct LocalTab {
     entries: Vec<Entry>,
     selected: BTreeSet<PathBuf>,
     error: Option<String>,
+    expanded: BTreeSet<PathBuf>,
+    tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
+    roots: Vec<PathBuf>,
 }
 impl LocalTab {
     fn new(folder: PathBuf) -> Self {
         let mut tab = Self { address: folder.to_string_lossy().into_owned(), folder,
-            filter: String::new(), entries: vec![], selected: BTreeSet::new(), error: None };
+            filter: String::new(), entries: vec![], selected: BTreeSet::new(), error: None,
+            expanded: BTreeSet::new(), tree_cache: HashMap::new(), roots: local_roots() };
+        tab.expand_ancestors();
         tab.refresh();
         tab
+    }
+    fn expand_ancestors(&mut self) {
+        self.expanded.extend(self.folder.ancestors().skip(1).map(std::path::Path::to_path_buf));
+        if let Some(root) = self.folder.ancestors().last() {
+            if !self.roots.iter().any(|p| p == root) { self.roots.push(root.to_path_buf()); }
+        }
+    }
+    fn tree_rows(&mut self) -> Vec<(PathBuf, usize, bool)> {
+        let mut result = Vec::new();
+        let mut stack: Vec<_> = self.roots.iter().rev().cloned().map(|p| (p, 0usize)).collect();
+        while let Some((path, depth)) = stack.pop() {
+            if result.len() >= 20_000 { break; }
+            let expanded = self.expanded.contains(&path);
+            if expanded && depth < 64 {
+                let children = self.tree_cache.entry(path.clone()).or_insert_with(|| {
+                    let mut children = fs::read_dir(&path).ok().into_iter().flatten().filter_map(Result::ok)
+                        .filter(|e| e.file_type().map(|ty| ty.is_dir() && !ty.is_symlink()).unwrap_or(false))
+                        .map(|e| e.path()).collect::<Vec<_>>();
+                    children.sort_by_key(|p| filename(p).to_lowercase());
+                    children
+                });
+                stack.extend(children.iter().rev().cloned().map(|p| (p, depth + 1)));
+            }
+            result.push((path, depth, expanded));
+        }
+        result
     }
     fn navigate(&mut self, folder: PathBuf) {
         let folder = if folder.is_absolute() { folder } else {
@@ -44,12 +78,14 @@ impl LocalTab {
             return;
         }
         self.folder = folder;
+        self.expand_ancestors();
         self.address = self.folder.to_string_lossy().into_owned();
         self.filter.clear();
         self.selected.clear();
         self.refresh();
     }
     fn refresh(&mut self) {
+        self.tree_cache.remove(&self.folder);
         match fs::read_dir(&self.folder) {
             Ok(dir) => {
                 self.error = None;
@@ -70,6 +106,34 @@ impl LocalTab {
     }
 }
 
+fn local_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" { fn GetLogicalDrives() -> u32; }
+        let mask = unsafe { GetLogicalDrives() };
+        return (0u32..26).filter(|i| mask & (1u32 << *i) != 0)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char))).collect();
+    }
+    #[cfg(not(windows))]
+    { vec![PathBuf::from("/")] }
+}
+fn plan_upload(selected: Vec<PathBuf>, to: Destination, music: bool, recursive: bool) -> Vec<Action> {
+    if selected.iter().any(|p| p.is_dir()) {
+        return vec![Action::FolderUpload { roots: selected, to, recursive, music }];
+    }
+    let mut result = Vec::new();
+    let mut raw = Vec::new();
+    let selected = if music { music_sources(selected) } else { selected };
+    for file in selected {
+        if music && is_music(&file) {
+            result.push(Action::MusicUpload { file, to: to.clone() });
+        } else { raw.push(file); }
+    }
+    if !raw.is_empty() { result.push(Action::Upload { files: raw, to }); }
+    result
+}
+
 struct RemoteTab {
     id: u64,
     chat: Option<i64>,
@@ -77,26 +141,41 @@ struct RemoteTab {
     export: Option<Export>,
     selected: BTreeSet<i64>,
     filter: String,
+    tree_filter: String,
+    expanded: BTreeSet<i64>,
+    cache: HashMap<(i64, Option<i64>), Export>,
+    auto_pending: bool,
 }
 impl RemoteTab {
-    fn new(id: u64) -> Self {
-        Self { id, chat: None, destination: None, export: None,
-            selected: BTreeSet::new(), filter: String::new() }
+    fn new(id: u64, location: RemoteLocation) -> Self {
+        Self { id, chat: location.chat, destination: location.destination, export: None,
+            selected: BTreeSet::new(), filter: String::new(), tree_filter: String::new(),
+            expanded: location.expanded.into_iter().collect(), cache: HashMap::new(), auto_pending: true }
+    }
+    fn location(&self) -> RemoteLocation {
+        RemoteLocation { chat: self.chat, destination: self.destination.clone(), expanded: self.expanded.iter().copied().collect() }
     }
     fn reset(&mut self) {
-        self.chat = None;
-        self.destination = None;
-        self.export = None;
-        self.selected.clear();
-        self.filter.clear();
+        *self = Self::new(self.id, RemoteLocation::default());
     }
     fn choose(&mut self, destination: Destination) {
         self.chat = Some(destination.chat);
+        self.expanded.insert(destination.chat);
+        self.export = self.cache.get(&(destination.chat, destination.topic)).cloned();
+        self.auto_pending = self.export.is_none();
         self.destination = Some(destination);
-        self.export = None;
         self.selected.clear();
         self.filter.clear();
     }
+}
+
+struct TransferProgress {
+    files: BTreeMap<String, (u64, u64, bool)>,
+    total: u64,
+    started: Instant,
+}
+impl Default for TransferProgress {
+    fn default() -> Self { Self { files: BTreeMap::new(), total: 0, started: Instant::now() } }
 }
 
 struct App {
@@ -112,6 +191,9 @@ struct App {
     rx: Receiver<Event>,
     active: Option<String>,
     active_job: Option<u64>,
+    cancel: Option<Arc<AtomicBool>>,
+    can_cancel: bool,
+    progress: TransferProgress,
     running: bool,
     log: String,
     notice: String,
@@ -130,17 +212,31 @@ impl App {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(9.0, 5.0);
         cc.egui_ctx.set_style(style);
-        let local_tabs = state.local_paths.iter().cloned().map(LocalTab::new).collect();
+        let local_tabs = state.local_paths.iter().cloned().enumerate().map(|(i, path)| {
+            let mut tab = LocalTab::new(path);
+            if let Some(expanded) = state.local_expanded.get(i) {
+                tab.expanded.extend(expanded.iter().cloned());
+            }
+            tab
+        }).collect();
+        let remote_tabs: Vec<_> = if state.remote_locations.is_empty() {
+            vec![RemoteTab::new(1, RemoteLocation::default())]
+        } else {
+            state.remote_locations.iter().cloned().enumerate().map(|(i, location)| RemoteTab::new(i as u64 + 1, location)).collect()
+        };
+        let next_tab = remote_tabs.len() as u64 + 1;
         let draft = state.settings.clone();
         let (tx, rx) = mpsc::channel();
-        Self { store, state, local_tabs, local_active: 0, remote_tabs: vec![RemoteTab::new(1)],
-            remote_active: 0, next_tab: 2, chats: vec![], tx, rx, active: None, active_job: None,
-            running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
+        Self { store, state, local_tabs, local_active: 0, remote_tabs,
+            remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
+            cancel: None, can_cancel: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft }
     }
 
     fn persist(&mut self) -> bool {
         self.state.local_paths = self.local_tabs.iter().map(|t| t.folder.clone()).collect();
+        self.state.local_expanded = self.local_tabs.iter().map(|t| t.expanded.iter().cloned().collect()).collect();
+        self.state.remote_locations = self.remote_tabs.iter().map(RemoteTab::location).collect();
         match self.store.save(&self.state) {
             Ok(()) => true,
             Err(e) => {
@@ -166,7 +262,9 @@ impl App {
         self.active = Some(label.clone());
         self.active_job = id;
         self.append_log(&format!("\n--- {label} ---\n"));
-        worker::start(work, self.tx.clone(), ctx.clone());
+        self.can_cancel = matches!(&work, Work::Chats(_) | Work::Browse { .. });
+        self.progress = TransferProgress::default();
+        self.cancel = Some(worker::start(work, self.tx.clone(), ctx.clone()));
     }
 
     fn enqueue(&mut self, actions: Vec<Action>) {
@@ -188,20 +286,44 @@ impl App {
             let event = match self.rx.try_recv() { Ok(e) => e, Err(_) => break };
             match event {
                 Event::Log(line) => self.append_log(&line),
+                Event::Batch { total } => self.progress = TransferProgress { total, ..TransferProgress::default() },
+                Event::Progress { name, current, total } => {
+                    let prev = self.progress.files.get(&name).copied();
+                    self.progress.files.insert(name, (current, total, prev.is_some_and(|(_, _, yes)| yes)));
+                }
+                Event::Confirmed { name } => {
+                    if let Some(row) = self.progress.files.get_mut(&name) { row.2 = true; }
+                }
                 Event::Done(result) => {
                     let job_id = self.active_job.take();
                     self.active = None;
+                    self.can_cancel = false;
+                    self.cancel = None;
                     match result {
                         Ok(Outcome::Chats(chats)) => {
                             self.chats = chats;
-                            // Old tab locations were tied to the previous list of destinations.
-                            for tab in &mut self.remote_tabs { tab.reset(); }
+                            // Retain existing tabs, but never keep a stale destination that disappeared.
+                            for tab in &mut self.remote_tabs {
+                                let Some(id) = tab.chat else { continue; };
+                                let Some(chat) = self.chats.iter().find(|c| c.id == id) else { tab.reset(); continue; };
+                                if let Some(target) = tab.destination.as_mut() {
+                                    if let Some(topic) = target.topic {
+                                        if let Some(t) = chat.topics.iter().find(|t| t.id == topic) {
+                                            target.label = format!("{} / {}", chat.name(), t.title);
+                                        } else { tab.reset(); }
+                                    } else if chat.topics.is_empty() { target.label = chat.name(); }
+                                    else { tab.destination = None; tab.export = None; tab.selected.clear(); }
+                                }
+                            }
+                            self.persist();
                             self.notice = format!("{} channels and groups available.", self.chats.len());
                         }
                         Ok(Outcome::Files { tab, target, export }) => {
                             let n = export.messages.len();
                             if let Some(t) = self.remote_tabs.iter_mut().find(|t| t.id == tab) {
-                                if t.destination.as_ref() == Some(&target) {
+                                if t.cache.len() >= 8 { t.cache.clear(); }
+                                t.cache.insert((target.chat, target.topic), export.clone());
+                                if t.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.topic == target.topic) {
                                     t.export = Some(export);
                                     t.selected.clear();
                                     self.notice = format!("{n} media messages loaded.");
@@ -226,7 +348,7 @@ impl App {
                             self.running = false;
                             if let Some(id) = job_id {
                                 if let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) {
-                                    job.status = if matches!(&job.action, Action::Upload { .. } | Action::Forward { .. } | Action::Download { .. }) { Status::Review } else { Status::Failed };
+                                    job.status = if matches!(&job.action, Action::Upload { .. } | Action::MusicUpload { .. } | Action::FolderUpload { .. } | Action::FolderTopics { .. } | Action::Forward { .. } | Action::Download { .. }) { Status::Review } else { Status::Failed };
                                     job.detail = error.clone();
                                 }
                                 self.persist();
@@ -278,6 +400,9 @@ impl App {
                 if ui.add_enabled(self.active.is_none(), egui::Button::new("Check tools")).clicked() {
                     self.start_work(ctx, Work::Tools(self.state.settings.clone()), "Checking tools".into(), None);
                 }
+                if self.can_cancel && ui.button("Cancel query").clicked() {
+                    if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("Session: {}", self.state.settings.namespace));
                     if self.active.is_some() { ui.spinner(); }
@@ -297,8 +422,7 @@ impl App {
         ui.heading("Local files");
         ui.horizontal_wrapped(|ui| {
             for (i, tab) in self.local_tabs.iter().enumerate() {
-                let name = filename(&tab.folder);
-                if ui.selectable_label(self.local_active == i, name).on_hover_text(tab.folder.display().to_string()).clicked() {
+                if ui.selectable_label(self.local_active == i, filename(&tab.folder)).on_hover_text(tab.folder.display().to_string()).clicked() {
                     self.local_active = i;
                 }
             }
@@ -314,46 +438,74 @@ impl App {
                 self.persist();
             }
         });
-        let destination = self.remote_tabs[self.remote_active].destination.clone();
+        let remote = &self.remote_tabs[self.remote_active];
+        let destination = remote.destination.clone();
+        let forum = remote.chat.and_then(|id| self.chats.iter().find(|c| c.id == id))
+            .filter(|chat| !chat.topics.is_empty())
+            .map(|chat| Destination { chat: chat.id, topic: None, label: chat.name() });
+        let settings = self.state.settings.clone();
         let mut dirty = false;
         let mut jobs = vec![];
         {
             let tab = &mut self.local_tabs[self.local_active];
             ui.horizontal(|ui| {
                 if ui.button("Up").clicked() {
-                    if let Some(parent) = tab.folder.parent().map(std::path::Path::to_path_buf) {
-                        tab.navigate(parent);
-                        dirty = true;
-                    }
+                    if let Some(parent) = tab.folder.parent().map(std::path::Path::to_path_buf) { tab.navigate(parent); dirty = true; }
                 }
                 if ui.button("Open folder…").clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() {
-                        tab.navigate(folder);
-                        dirty = true;
-                    }
+                    if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() { tab.navigate(folder); dirty = true; }
                 }
-                if ui.button("Refresh").clicked() { tab.refresh(); }
+                if ui.button("Refresh").clicked() { tab.tree_cache.clear(); tab.refresh(); }
             });
             ui.horizontal(|ui| {
-                let response = ui.add_sized([ (ui.available_width() - 52.0).max(100.0), 26.0],
-                    egui::TextEdit::singleline(&mut tab.address));
+                let response = ui.add_sized([(ui.available_width() - 52.0).max(100.0), 26.0], egui::TextEdit::singleline(&mut tab.address));
                 if ui.button("Go").clicked() || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    tab.navigate(PathBuf::from(tab.address.trim()));
-                    dirty = true;
+                    tab.navigate(PathBuf::from(tab.address.trim())); dirty = true;
                 }
             });
-            ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter filenames").desired_width(f32::INFINITY));
+            // Tree and file list remain visible at the same time.
+            let tree_height = (ui.available_height() * 0.34).clamp(72.0, 220.0);
+            let rows = tab.tree_rows();
+            let mut toggle = None;
+            let mut open = None;
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                egui::ScrollArea::vertical().id_salt(("local-tree", self.local_active)).max_height(tree_height)
+                    .auto_shrink([false, false]).show_rows(ui, 24.0, rows.len(), |ui, range| {
+                        for i in range {
+                            let (path, depth, expanded) = &rows[i];
+                            ui.horizontal(|ui| {
+                                ui.add_space((*depth as f32 * 13.0).min(160.0));
+                                if ui.small_button(if *expanded { "▼" } else { "▶" }).clicked() { toggle = Some(path.clone()); }
+                                if ui.selectable_label(tab.folder == *path, filename(path)).on_hover_text(path.display().to_string()).clicked() { open = Some(path.clone()); }
+                            });
+                        }
+                    });
+            });
+            if let Some(path) = toggle {
+                if !tab.expanded.remove(&path) { tab.expanded.insert(path); }
+                dirty = true;
+            }
+            if let Some(path) = open { tab.navigate(path); dirty = true; }
+
+            ui.horizontal_wrapped(|ui| {
+                let ancestors: Vec<_> = tab.folder.ancestors().map(std::path::Path::to_path_buf).collect();
+                for (i, path) in ancestors.into_iter().rev().enumerate() {
+                    if i != 0 { ui.label("/"); }
+                    if ui.small_button(filename(&path)).clicked() { tab.navigate(path); dirty = true; }
+                }
+            });
+            ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter files and folders").desired_width(f32::INFINITY));
             if let Some(error) = &tab.error { ui.colored_label(Color32::LIGHT_RED, error); }
             ui.horizontal(|ui| {
                 if ui.button("Select visible").clicked() {
                     let filter = tab.filter.to_lowercase();
-                    tab.selected.extend(tab.entries.iter().filter(|e| !e.dir && e.name.to_lowercase().contains(&filter)).map(|e| e.path.clone()));
+                    tab.selected.extend(tab.entries.iter().filter(|e| e.name.to_lowercase().contains(&filter)).map(|e| e.path.clone()));
                 }
                 if ui.button("Clear").clicked() { tab.selected.clear(); }
                 ui.label(format!("{} selected", tab.selected.len()));
             });
             ui.separator();
-            let height = (ui.available_height() - 94.0).max(85.0);
+            let height = (ui.available_height() - 97.0).max(65.0);
             let mut navigate = None;
             let filter = tab.filter.to_lowercase();
             let visible: Vec<_> = tab.entries.iter().filter(|e| e.name.to_lowercase().contains(&filter)).collect();
@@ -362,15 +514,14 @@ impl App {
                     for i in row_range {
                         let entry = visible[i];
                         ui.horizontal(|ui| {
+                            let mut selected = tab.selected.contains(&entry.path);
+                            if ui.checkbox(&mut selected, "").changed() {
+                                if selected { tab.selected.insert(entry.path.clone()); } else { tab.selected.remove(&entry.path); }
+                            }
                             if entry.dir {
                                 ui.label(RichText::new("DIR").small().color(ACCENT));
-                                let clicked = ui.selectable_label(false, &entry.name).on_hover_text("Open directory");
-                                if clicked.clicked() { navigate = Some(entry.path.clone()); }
+                                if ui.selectable_label(false, &entry.name).on_hover_text("Open directory").clicked() { navigate = Some(entry.path.clone()); }
                             } else {
-                                let mut selected = tab.selected.contains(&entry.path);
-                                if ui.checkbox(&mut selected, "").changed() {
-                                    if selected { tab.selected.insert(entry.path.clone()); } else { tab.selected.remove(&entry.path); }
-                                }
                                 let width = (ui.available_width() - 90.0).max(35.0);
                                 ui.add_sized([width, 22.0], egui::Label::new(&entry.name).truncate()).on_hover_text(&entry.name);
                                 ui.label(RichText::new(bytes(entry.size)).small().color(Color32::GRAY));
@@ -382,24 +533,48 @@ impl App {
             ui.separator();
             let selected: Vec<PathBuf> = tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).map(|e| e.path.clone()).collect();
             let count = selected.len();
+            let has_dirs = selected.iter().any(|p| p.is_dir());
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Queue upload →").fill(Color32::from_rgb(31, 92, 75))).clicked() {
+                if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new(if settings.auto_music { "Queue upload (Music auto) →" } else { "Queue upload →" }).fill(Color32::from_rgb(31, 92, 75))).clicked() {
                     if let Some(to) = destination.clone() {
-                        jobs.push(Action::Upload { files: selected.clone(), to });
+                        jobs.extend(plan_upload(selected.clone(), to, settings.auto_music, settings.recursive));
                     }
                 }
-                if ui.add_enabled(count > 0, egui::Button::new("Inspect")).clicked() {
-                    jobs.extend(selected.iter().cloned().map(|file| Action::Probe { file }));
-                }
-                let flacs: Vec<_> = selected.iter().filter(|f| f.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("flac"))).cloned().collect();
-                if ui.add_enabled(!flacs.is_empty() && flacs.len() == count, egui::Button::new(format!("FLAME · {} kbps", self.state.settings.bitrate))).clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose output folder for MP3 versions").pick_folder() {
-                        jobs.extend(flacs.into_iter().map(|file| Action::Convert { file, folder: folder.clone() }));
+                ui.menu_button("More actions…", |ui| {
+                    if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Queue originals only")).clicked() {
+                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected.clone(), to, false, settings.recursive)); }
+                        ui.close_menu();
                     }
-                }
+                    if ui.add_enabled(count == 1 && has_dirs && forum.is_some(), egui::Button::new("Queue folder → topics (originals)")).clicked() {
+                        if let Some(to) = forum.clone() {
+                            let root = selected[0].clone();
+                            let confirm = rfd::MessageDialog::new().set_title("Create topics and send files?")
+                                .set_description(format!("Create or reuse one topic per subfolder of {} in {}. This sends original files, without musical enrichment.", root.display(), to.label))
+                                .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
+                            if confirm { jobs.push(Action::FolderTopics { root, to, recursive: settings.recursive }); }
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && !has_dirs, egui::Button::new("Inspect with FFprobe")).clicked() {
+                        jobs.extend(selected.iter().cloned().map(|file| Action::Probe { file }));
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|p| is_music(p)), egui::Button::new("Enrich copies locally")).clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose enriched music output folder").pick_folder() {
+                            jobs.extend(music_sources(selected.clone()).into_iter().map(|file| Action::Enrich { file, folder: folder.clone() }));
+                        }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && selected.iter().all(|p| is_flac(p)), egui::Button::new(format!("MP3 only · {} kbps", settings.bitrate))).clicked() {
+                        if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose MP3 output folder").pick_folder() {
+                            jobs.extend(selected.iter().cloned().map(|file| Action::Convert { file, folder: folder.clone() }));
+                        }
+                        ui.close_menu();
+                    }
+                });
             });
             ui.label(RichText::new(format!("{} entries · {}", tab.entries.len(),
-                destination.as_ref().map(|d| d.label.as_str()).unwrap_or("Select a Telegram destination"))).small().color(Color32::GRAY));
+                destination.as_ref().map(|d| d.label.as_str()).unwrap_or("Choose a Telegram channel or topic"))).small().color(Color32::GRAY));
         }
         if dirty { self.persist(); }
         self.enqueue(jobs);
@@ -407,6 +582,7 @@ impl App {
 
     fn remote_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Telegram");
+        let mut dirty = false;
         ui.horizontal_wrapped(|ui| {
             for (i, tab) in self.remote_tabs.iter().enumerate() {
                 let title = tab.destination.as_ref().map(|d| d.label.clone()).unwrap_or_else(|| format!("Chats {}", i + 1));
@@ -414,108 +590,116 @@ impl App {
                 if ui.selectable_label(self.remote_active == i, short).on_hover_text(title).clicked() { self.remote_active = i; }
             }
             if ui.button("+").on_hover_text("New Telegram tab").clicked() {
-                self.remote_tabs.push(RemoteTab::new(self.next_tab));
+                self.remote_tabs.push(RemoteTab::new(self.next_tab, RemoteLocation::default()));
                 self.next_tab += 1;
                 self.remote_active = self.remote_tabs.len() - 1;
+                dirty = true;
             }
             if ui.add_enabled(self.remote_tabs.len() > 1, egui::Button::new("Close tab")).clicked() {
                 self.remote_tabs.remove(self.remote_active);
                 self.remote_active = self.remote_active.min(self.remote_tabs.len() - 1);
+                dirty = true;
             }
         });
+        if self.chats.is_empty() {
+            ui.label("Use Connect / refresh chats to load your channels and groups.");
+            if dirty { self.persist(); }
+            return;
+        }
 
-        let other_destinations = self.remote_tabs.iter().enumerate()
-            .filter(|(i, _)| *i != self.remote_active)
+        let other_destinations = self.remote_tabs.iter().enumerate().filter(|(i, _)| *i != self.remote_active)
             .filter_map(|(_, t)| t.destination.clone().filter(|d| d.topic.is_some())).collect::<Vec<_>>();
         let mut work = None;
         let mut actions = vec![];
         let is_busy = self.active.is_some() || self.running;
-        let tab = &mut self.remote_tabs[self.remote_active];
-        let current_chat = tab.chat.and_then(|id| self.chats.iter().find(|c| c.id == id));
+        let settings = self.state.settings.clone();
         let local_folder = self.local_tabs[self.local_active].folder.clone();
-
-        if self.chats.is_empty() {
-            ui.add_space(20.0);
-            ui.label("Use Connect / refresh chats to load your channels and groups.");
-            return;
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("All chats").clicked() { tab.reset(); }
-            if let Some(chat) = current_chat {
-                if !chat.topics.is_empty() && ui.button("Topics").clicked() {
-                    tab.destination = None;
-                    tab.export = None;
-                    tab.selected.clear();
-                    tab.filter.clear();
+        let tab = &mut self.remote_tabs[self.remote_active];
+        ui.add(egui::TextEdit::singleline(&mut tab.tree_filter).hint_text("Find chat or topic, name or ID").desired_width(f32::INFINITY));
+        let tree_filter = tab.tree_filter.to_lowercase();
+        let mut rows: Vec<(&Chat, Option<&Topic>)> = vec![];
+        for chat in &self.chats {
+            let chat_match = chat.name().to_lowercase().contains(&tree_filter) || chat.id.to_string().contains(&tree_filter);
+            let topic_matches = chat.topics.iter().any(|t| t.title.to_lowercase().contains(&tree_filter) || t.id.to_string().contains(&tree_filter));
+            if !chat_match && !topic_matches { continue; }
+            rows.push((chat, None));
+            if tab.expanded.contains(&chat.id) || !tree_filter.is_empty() {
+                for topic in &chat.topics {
+                    if chat_match || topic.title.to_lowercase().contains(&tree_filter) || topic.id.to_string().contains(&tree_filter) {
+                        rows.push((chat, Some(topic)));
+                    }
                 }
             }
-            if let Some(d) = &tab.destination {
-                ui.label(RichText::new(&d.label).strong().color(ACCENT));
-            } else if let Some(chat) = current_chat { ui.label(chat.name()); }
-        });
-        if let Some(d) = &tab.destination {
-            ui.label(RichText::new(format!("Chat {}{}", d.chat, d.topic.map(|id| format!(" · Topic {id}")).unwrap_or_default())).small().color(Color32::GRAY));
         }
-        ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter this view").desired_width(f32::INFINITY));
-        let filter = tab.filter.to_lowercase();
-        ui.separator();
-        let height = (ui.available_height() - 105.0).max(85.0);
-
-        if tab.chat.is_none() {
-            let chats: Vec<_> = self.chats.iter().filter(|c| c.name().to_lowercase().contains(&filter) || c.id.to_string().contains(&filter)).collect();
-            egui::ScrollArea::vertical().id_salt(("chats", tab.id)).max_height(height).auto_shrink([false, false])
-                .show_rows(ui, 27.0, chats.len(), |ui, range| {
+        let tree_height = (ui.available_height() * 0.38).clamp(84.0, 245.0);
+        let mut choice = None;
+        let mut group = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt(("remote-tree", tab.id)).max_height(tree_height)
+                .auto_shrink([false, false]).show_rows(ui, 25.0, rows.len(), |ui, range| {
                     for i in range {
-                        let chat = chats[i];
+                        let (chat, topic) = rows[i];
                         ui.horizontal(|ui| {
-                            if ui.selectable_label(false, chat.name()).clicked() {
-                                tab.chat = Some(chat.id);
-                                tab.filter.clear();
-                                if chat.topics.is_empty() {
-                                    tab.choose(Destination { chat: chat.id, topic: None, label: chat.name() });
-                                } else {
-                                    tab.destination = None;
-                                    tab.export = None;
-                                    tab.selected.clear();
+                            if let Some(topic) = topic {
+                                ui.add_space(28.0);
+                                let label = format!("{} · #{}", topic.title, topic.id);
+                                let selected = tab.destination.as_ref().is_some_and(|d| d.chat == chat.id && d.topic == Some(topic.id));
+                                let width = ui.available_width();
+                                if ui.add_sized([width, 23.0], egui::SelectableLabel::new(selected, &label)).on_hover_text(label).clicked() {
+                                    choice = Some(Destination { chat: chat.id, topic: Some(topic.id), label: format!("{} / {}", chat.name(), topic.title) });
+                                }
+                            } else {
+                                if !chat.topics.is_empty() {
+                                    if ui.small_button(if tab.expanded.contains(&chat.id) { "▼" } else { "▶" }).clicked() {
+                                        if !tab.expanded.remove(&chat.id) { tab.expanded.insert(chat.id); }
+                                        dirty = true;
+                                    }
+                                } else { ui.add_space(22.0); }
+                                let label = format!("{} · {} · {}", chat.name(), chat.kind, chat.id);
+                                let selected = tab.chat == Some(chat.id) && tab.destination.as_ref().is_none_or(|d| d.topic.is_none());
+                                let width = ui.available_width();
+                                if ui.add_sized([width, 23.0], egui::SelectableLabel::new(selected, &label)).on_hover_text(label).clicked() {
+                                    if chat.topics.is_empty() {
+                                        choice = Some(Destination { chat: chat.id, topic: None, label: chat.name() });
+                                    } else { group = Some(chat.id); }
                                 }
                             }
-                            ui.label(RichText::new(if chat.topics.is_empty() { chat.kind.clone() } else { format!("{} topics", chat.topics.len()) }).small().color(Color32::GRAY));
                         });
                     }
                 });
-        } else if tab.destination.is_none() {
-            if let Some(chat) = current_chat {
-                let topics = chat.topics.iter().filter(|t| t.title.to_lowercase().contains(&filter)).collect::<Vec<_>>();
-                egui::ScrollArea::vertical().id_salt(("topics", tab.id)).max_height(height).auto_shrink([false, false])
-                    .show_rows(ui, 27.0, topics.len(), |ui, range| {
-                        for i in range {
-                            let topic = topics[i];
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(false, &topic.title).clicked() {
-                                    tab.choose(Destination { chat: chat.id, topic: Some(topic.id), label: format!("{} / {}", chat.name(), topic.title) });
-                                }
-                                ui.label(RichText::new(format!("#{}", topic.id)).small().color(Color32::GRAY));
-                            });
-                        }
-                    });
-            }
-        } else {
-            let target = tab.destination.clone().expect("checked above");
+        });
+        if let Some(chat) = group {
+            tab.chat = Some(chat); tab.destination = None; tab.export = None; tab.selected.clear();
+            tab.expanded.insert(chat); tab.auto_pending = false; dirty = true;
+        }
+        if let Some(destination) = choice { tab.choose(destination); dirty = true; }
+
+        if let Some(target) = tab.destination.clone() {
+            ui.label(RichText::new(format!("{}  ·  {}{}", target.label, target.chat, target.topic.map(|id| format!("/#{id}")).unwrap_or_default())).color(ACCENT).strong());
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!is_busy, egui::Button::new(format!("Load last {}", self.state.settings.recent_limit))).clicked() {
-                    work = Some(Work::Browse { settings: self.state.settings.clone(), target: target.clone(), tab: tab.id });
+                if ui.add_enabled(!is_busy, egui::Button::new(format!("Refresh files (last {})", settings.recent_limit))).clicked() {
+                    work = Some(Work::Browse { settings: settings.clone(), target: target.clone(), tab: tab.id });
+                    tab.auto_pending = false;
                 }
                 if let Some(export) = &tab.export {
                     if ui.button("Select visible").clicked() {
+                        let filter = tab.filter.to_lowercase();
                         tab.selected.extend(export.messages.iter().filter(|m| m.file.to_lowercase().contains(&filter)).map(|m| m.id));
                     }
                 }
                 if ui.button("Clear").clicked() { tab.selected.clear(); }
                 ui.label(format!("{} selected", tab.selected.len()));
             });
+            ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter media files").desired_width(f32::INFINITY));
+            if work.is_none() && tab.auto_pending && settings.auto_browse && !is_busy {
+                work = Some(Work::Browse { settings: settings.clone(), target: target.clone(), tab: tab.id });
+                tab.auto_pending = false;
+            }
+            let height = (ui.available_height() - 61.0).max(60.0);
             if let Some(export) = &tab.export {
+                let filter = tab.filter.to_lowercase();
                 let files: Vec<_> = export.messages.iter().filter(|m| m.file.to_lowercase().contains(&filter)).collect();
-                egui::ScrollArea::vertical().id_salt(("remote-files", tab.id)).max_height((height - 32.0).max(65.0)).auto_shrink([false, false])
+                egui::ScrollArea::vertical().id_salt(("remote-files", tab.id)).max_height(height).auto_shrink([false, false])
                     .show_rows(ui, 26.0, files.len(), |ui, range| {
                         for i in range {
                             let file = files[i];
@@ -531,10 +715,9 @@ impl App {
                         }
                     });
             } else {
-                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), (height - 32.0).max(65.0)),
-                    egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.label("Destination selected. Load messages only when you want to browse or download.");
-                    });
+                ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(if is_busy { "Waiting for Telegram…" } else { "Destination ready. Refresh files to browse." });
+                });
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -551,7 +734,7 @@ impl App {
                         if target.chat == to.chat && target.topic == to.topic { continue; }
                         if ui.button(&to.label).clicked() {
                             let yes = rfd::MessageDialog::new().set_title("Queue remote copy")
-                                .set_description(format!("Copy all media from {} to {} using ForumClone? This is not limited to the currently loaded messages.", target.label, to.label))
+                                .set_description(format!("Copy all media from {} to {} using ForumClone? Not limited to the currently loaded messages.", target.label, to.label))
                                 .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
                             if yes { actions.push(Action::Forward { from: target.clone(), to: to.clone() }); }
                             ui.close_menu();
@@ -559,7 +742,11 @@ impl App {
                     }
                 });
             });
+        } else {
+            ui.label("Select a channel or expand a group and select its exact topic.");
+            if tab.chat.is_some() { ui.label("The group root is also available for the folder-to-topic upload action."); }
         }
+        if dirty { self.persist(); }
         if let Some(work) = work { self.start_work(ctx, work, "Reading selected Telegram location".into(), None); }
         self.enqueue(actions);
     }
@@ -569,7 +756,8 @@ impl App {
             ui.horizontal(|ui| {
                 ui.heading("Transfer & enrichment queue");
                 let pending = self.state.jobs.iter().filter(|j| j.status == Status::Pending).count();
-                ui.label(format!("{pending} pending"));
+                let complete = self.state.jobs.iter().filter(|j| j.status == Status::Done).count();
+                ui.label(format!("{pending} pending · {complete}/{} done", self.state.jobs.len()));
                 if ui.add_enabled(!self.running && pending > 0 && self.active.is_none(), egui::Button::new("Start queue").fill(Color32::from_rgb(31, 92, 75))).clicked() {
                     self.running = self.persist();
                     if self.running { self.notice = "Queue started".into(); }
@@ -583,6 +771,24 @@ impl App {
                     self.persist();
                 }
             });
+            if self.active_job.is_some() && !self.progress.files.is_empty() {
+                let sum: u64 = self.progress.files.values().map(|(current, _, _)| *current).sum();
+                let confirmed = self.progress.files.values().filter(|(_, _, yes)| *yes).count();
+                let seconds = self.progress.started.elapsed().as_secs_f64().max(0.1);
+                let rate = sum as f64 / seconds;
+                if self.progress.total > 0 {
+                    let frac = (sum as f64 / self.progress.total as f64).min(1.0) as f32;
+                    let remaining = self.progress.total.saturating_sub(sum);
+                    let eta = if rate > 0.0 { format!(" · ~{}s", (remaining as f64 / rate).ceil() as u64) } else { String::new() };
+                    ui.add(egui::ProgressBar::new(frac).text(format!("Current batch: {} / {} · {}/s{} · {confirmed} confirmed",
+                        bytes(sum), bytes(self.progress.total), bytes(rate as u64), eta)));
+                }
+                for (name, (current, total, confirmed)) in self.progress.files.iter().filter(|(_, (_, _, yes))| !*yes).take(4) {
+                    let fraction = if *total > 0 { *current as f32 / *total as f32 } else { 0.0 };
+                    ui.add(egui::ProgressBar::new(fraction).text(format!("{name} · {} / {}{}", bytes(*current), bytes(*total),
+                        if *confirmed { " · sent" } else { "" })));
+                }
+            }
             ui.separator();
             ui.columns(2, |columns| {
                 let mut remove = None;
@@ -615,6 +821,18 @@ impl App {
                                         for file in files { ui.label(file.display().to_string()); }
                                     });
                                 });
+                            }
+                            Action::MusicUpload { file, to } => {
+                                ui.label(RichText::new(format!("Chat {} / {:?} · {} · {}", to.chat, to.topic, job.settings.namespace,
+                                    if is_flac(file) { format!("FLAC + {} kbps MP3", job.settings.bitrate) } else { "MP3, no re-encoding".into() })).small().color(Color32::GRAY));
+                            }
+                            Action::FolderUpload { roots, to, recursive, music } => {
+                                ui.label(RichText::new(format!("Chat {} / {:?} · {} · {}", to.chat, to.topic,
+                                    if *recursive { "Recursive" } else { "Top level" }, if *music { "Music auto" } else { "Originals" })).small().color(Color32::GRAY));
+                                ui.push_id(job.id, |ui| { ui.collapsing("Selected paths", |ui| { for p in roots { ui.label(p.display().to_string()); } }); });
+                            }
+                            Action::FolderTopics { root, to, .. } => {
+                                ui.label(format!("{} → chat {} (originals)", root.display(), to.chat));
                             }
                             Action::Download { export, folder, .. } => {
                                 ui.push_id(job.id, |ui| {
@@ -660,7 +878,8 @@ impl App {
         let mut open = self.settings_open;
         let mut apply = false;
         egui::Window::new("Enricher settings").open(&mut open).collapsible(false).resizable(true)
-            .default_width(550.0).show(ctx, |ui| {
+            .default_width(580.0).show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(670.0).show(ui, |ui| {
                 let draft = &mut self.draft;
                 ui.label("Executables — actual binaries, not .bat wrappers. Existing TDL login is reused.");
                 egui::Grid::new("executables").num_columns(3).spacing([10.0, 8.0]).show(ui, |ui| {
@@ -677,10 +896,24 @@ impl App {
                         }
                         ui.end_row();
                     }
-                    ui.label("TDL namespace"); ui.text_edit_singleline(&mut draft.namespace); ui.end_row();
+                    ui.label("TDL namespace"); ui.text_edit_singleline(&mut draft.namespace);
+                    ui.menu_button("Presets", |ui| {
+                        for value in ["default", "enricher"] {
+                            if ui.button(value).clicked() { draft.namespace = value.into(); ui.close_menu(); }
+                        }
+                    }); ui.end_row();
+                    ui.label("NTP host"); ui.text_edit_singleline(&mut draft.ntp); ui.label("Empty: system clock"); ui.end_row();
                 });
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Reconnect timeout (s)"); ui.add(egui::DragValue::new(&mut draft.reconnect_secs).range(10..=600));
+                    ui.label("Read timeout (s)"); ui.add(egui::DragValue::new(&mut draft.query_secs).range(15..=1800));
+                });
+                ui.checkbox(&mut draft.tdl_debug, "Enable verbose TDL debug logging");
+                ui.separator();
                 ui.label("Transfer settings");
+                ui.checkbox(&mut draft.recursive, "Include subdirectories in folder uploads");
+                ui.checkbox(&mut draft.auto_browse, "Load recent media when selecting a new Telegram location");
                 ui.checkbox(&mut draft.use_forumclone, "Use ForumClone for uploads (automatic binary splitting)");
                 ui.horizontal(|ui| {
                     ui.label("Threads per file"); ui.add(egui::DragValue::new(&mut draft.threads).range(1..=32));
@@ -695,6 +928,13 @@ impl App {
                     ui.label("Recent messages"); ui.add(egui::DragValue::new(&mut draft.recent_limit).range(10..=5000));
                 });
                 ui.separator();
+                ui.heading("Music enrichment");
+                ui.checkbox(&mut draft.auto_music, "Automatic music upload: FLAC + MP3, or existing MP3");
+                ui.checkbox(&mut draft.replay_gain, "Calculate per-track ReplayGain and peak (no normalization)");
+                ui.checkbox(&mut draft.online_tags, "Fill missing tags via MusicBrainz");
+                ui.checkbox(&mut draft.online_art, "Find missing embedded covers via Cover Art Archive");
+                ui.checkbox(&mut draft.online_lyrics, "Find missing lyrics via LRCLIB");
+                ui.label(RichText::new("Online lookup sends artist, title, album and duration, never audio or Telegram account details. Existing tags and lyrics take precedence.").small());
                 ui.horizontal(|ui| {
                     ui.label("FLAME CBR");
                     egui::ComboBox::from_id_salt("bitrate").selected_text(format!("{} kbps", draft.bitrate)).show_ui(ui, |ui| {
@@ -705,6 +945,7 @@ impl App {
                 });
                 ui.label(RichText::new("Changes apply to new jobs only. Existing jobs retain their session, destination and options. Switching TDL sessions resets the Telegram browser.").small());
                 if ui.add_enabled(self.active.is_none(), egui::Button::new("Save settings")).clicked() { apply = true; }
+                });
             });
         if apply {
             self.draft.normalize();
@@ -762,7 +1003,7 @@ fn main() -> eframe::Result<()> {
         }
     };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([1250.0, 800.0]).with_min_inner_size([940.0, 570.0]),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1350.0, 900.0]).with_min_inner_size([1050.0, 700.0]),
         ..Default::default()
     };
     eframe::run_native(&format!("Enricher {VERSION}"), options,
