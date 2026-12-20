@@ -40,19 +40,37 @@ Click **Check tools**, then **Connect / refresh chats**. Start with a private te
 7. **More actions → Enrich copies locally** exports the enriched FLAC and MP3 pair (or an enriched MP3 copy) to a chosen folder without upload. **MP3 only** retains the original manual conversion workflow. Existing local outputs are never overwritten.
 8. **Inspect with FFprobe** creates FFprobe JSON reports in the application data directory. The Activity panel displays the report.
 
-**Start queue** is the explicit point at which queued transfers and conversions execute. **Pause after current** lets the current subprocess finish. Enricher uses only one active worker/TDL process per instance to avoid session conflicts; the configured limit applies to simultaneous files within one subprocess. Long lists of uploads are divided into command-line-sized batches.
+**Start queue** starts queued transfers and conversions. **Pause after job** lets the active job finish. **Pause transfer now** terminates only the active transfer's own process tree and keeps its job in the queue. **Resume…** requires a destination check, then continues the queue. **Cancel** on a paused job removes its local checkpoint after confirmation, but never deletes messages already sent. Local music preparation may finish before a pause takes effect. An uncertain transfer blocks the queue until it is resumed or removed.
 
-The queue and settings persist in `%LOCALAPPDATA%\Enricher\state.json`; probes are under `probes\` and forward checkpoints under `forumclone\`. Open local folders, expanded trees and remote tab selections persist, but Telegram message lists are cached only in memory (up to eight locations per tab). After connecting, invalid destinations are cleared. No music cache or session credentials are copied into Enricher. Activity is kept in memory and can be copied to the clipboard.
+### Refresh Telegram while transferring
+
+The navigation and transfer workers are independent. Refreshing chats or media is always available during an upload. TDL uses an exclusive Bolt database per namespace: with the default single namespace, requests wait for the next eligible transfer batch and get priority before another batch begins. During media preparation they can run immediately. A single very large upload or folder-to-topic operation cannot be interrupted for a query unless you pause it.
+
+For true simultaneous browsing, independently log in to the **same Telegram account** in another namespace (for example `enricher-read`) using TDL's standard login:
+
+```powershell
+tdl -n enricher-read --ntp pool.ntp.org login -T qr
+```
+
+Then enter `enricher-read` in **Settings → Read namespace (optional)**. Leave the main namespace unchanged. This optional login is used only for queries. Do not copy a session database or use a different account: Enricher does not compare the accounts automatically. The configured transfer concurrency still applies to files inside each transfer batch.
+
+### Interrupted uploads
+
+Normal uploads, automatic music uploads and recursive folder uploads keep a local frozen plan and append-only receipts in `transfers/<job-id>/`. ForumClone emits `Sent` only after Telegram confirms a file or binary part. Those confirmed entries are skipped on resume, including completed FLAC/MP3 variants. Prepared music copies are kept only until that source is fully confirmed. Standard TDL uploads record a batch only after a successful exit.
+
+For a partially confirmed split file, the first normal upload still uses ForumClone's native streaming split. On resume Enricher stages just one pending byte range at a time (the exact `.001`, `.002`, etc. suffix), sends it as a binary document, then discards the temporary copy. This requires free space for up to one configured 2000/4000 MiB part. Source length and modification time must remain unchanged. No byte-level MTProto resume is attempted. If a send reached Telegram but its acknowledgement was lost, there is no reliable way to distinguish it from a missing file using the current CLI. Inspect unconfirmed entries shown in Activity before retrying. Folder-to-topic jobs, downloads and remote forwarding do not have this local upload journal; they keep the underlying engine's state and require manual review before retrying.
+
+The queue and settings persist in `%LOCALAPPDATA%\Enricher\state.json`; probes are under `probes\` and forward checkpoints under `forumclone\`. Open local folders, expanded trees and remote tab selections persist, but Telegram message lists are cached only in memory (up to eight locations per tab). After connecting, invalid destinations are cleared. No session credentials are copied into Enricher. Interrupted jobs may temporarily retain their local music variants and checkpoint; completed or explicitly removed jobs clean up their transfer directory. Activity is kept in memory and can be copied to the clipboard.
 
 ## Important limitations
 
-- Experimental first version; live Telegram operations and Windows behavior require user testing. It is not a full FTP replacement yet.
+- Experimental desktop application; live Telegram operations and Windows behavior require user testing. It is not a full FTP replacement yet.
 - Only channels and groups are shown; personal chats/Saved Messages are not exposed as destinations in this version. No automatic Telegram login, destructive actions, deletion, or background uploads at startup.
 - Recent file browsing is bounded and optionally automatic; no full-history paging, continuous sync or drag-and-drop yet. Local directory uploads skip symlinks/junctions for safety. Folder-to-topic jobs use ForumClone directly.
-- On partial failure or unexpected termination, an upload/download/forward is marked **Check destination**. Do not retry blindly; inspect any files already transferred. ForumClone's existing forwarding checkpoint preserves its own progress, but local uploads are not resumable at an individual-part level. Read-only chat and media queries can be cancelled or time out; do not kill active uploads automatically. Pause between jobs and wait before closing.
+- On partial failure or unexpected termination a transfer is marked **Check destination**; a user-requested interruption is marked **Paused**. Confirmed upload receipts survive restarts, but an unconfirmed in-flight send is ambiguous. Do not retry blindly. Existing pre-0.1.2 interrupted jobs have no upload receipts. Read-only queries can be cancelled independently. The controlled transfer uses a private Windows Job Object to stop descendants with the parent; it fails closed if the process cannot be contained.
 - The automatic music profile supports FLAC and MP3 initially. Online lookup sends textual track identifiers and duration to the selected services; disable these options in Settings for offline enrichment. Missing/ambiguous results remain missing. Existing embedded lyrics suppress all lyrics lookups, and matching downloaded LRC is preferred over plain lyrics. File tags are copied via FFmetadata; unusual ID3 frames and additional artwork beyond the first attached cover are not guaranteed. Each staged result is checked for codec, duration, key tags, artwork and lyrics before sending. The original source is unchanged.
 - Track ReplayGain is measured with FFmpeg's replaygain filter; album gain is not calculated, and source album tags are not applied to derived MP3. The shared recording ID is written to both variants; automatic consumption of that ID by Replay and chat-level catalogs are future integration work.
-- Online providers may decline or rate-limit requests. No provider result is uploaded automatically to a public metadata service; unknown/failed online lookups are skipped. The temporary staging files are removed when the job finishes; if a send is ambiguous, verify Telegram before repeating. The queue does not yet resume at variant/part granularity.
+- Online providers may decline or rate-limit requests. No provider result is uploaded automatically to a public metadata service; unknown/failed online lookups are skipped. Prepared music variants are retained until confirmed or the job is removed; if a send is ambiguous, verify Telegram before repeating.
 - For downloads, the original TDL selection format is used; filename collision handling is delegated to TDL. Test with an empty folder first.
 - ForumClone upload byte progress is parsed into individual and current-batch bars, approximate average speed and ETA. A byte count of 100% is not confirmation until ForumClone acknowledges the send. Other engines still expose textual activity.
 - No Linux binaries or updater UI in 0.1. The repository is ready for Windows CI; a tagged release also publishes the ZIP.
@@ -70,7 +88,7 @@ The Windows Actions workflow builds the executable and packages it in a ZIP. A t
 
 ## Roadmap
 
-- More complete local/remote browsing and transfer controls, sequential and concurrent queues, richer progress and per-file acknowledgements.
+- Additional remote file browsing and parallel queues, engine-level byte resume and fully checkpointed folder-to-topic transfers.
 - Replay profile: album ReplayGain, more input containers, manual review of uncertain provider matches, richer synced lyric types, catalog export and explicit adoption of the shared recording ID in Replay.
 - Versioned compact manifests compatible with Replay and Relay, with message IDs captured from successful uploads; incremental remote-library analysis rather than rescanning everything.
 - Relay profile: probe video streams, enrich the manifest, binary splitting delegated to ForumClone; video conversion presets later.

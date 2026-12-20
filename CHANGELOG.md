@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- Align Telegram roots and topics in one left-aligned tree with persistent branches, icons and distinct IDs.
+- Separate navigation and transfer workers, prioritize same-namespace queries between bounded upload batches, and support an optional independently authenticated read namespace.
+- Pause active transfer process trees without removing queued work; add explicit resume/cancel controls and independent query cancellation.
+- Keep local, durable acknowledgement checkpoints for normal, enriched and recursive uploads; retain incomplete music variants and resume missing ForumClone binary parts without re-sending confirmed parts.
+- Expose uncertain sends for verification, clean completed checkpoints, and add namespace, receipt and process-control regression tests.
+
 ## 0.1.1
 
 - Add persistent drive and Telegram navigation trees, chat/topic IDs, breadcrumbs, directories and configurable recursive uploads, and original-only folder-to-topic uploads.

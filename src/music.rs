@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Sender, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "Enricher/0.1.1 (https://github.com/stranno/Enricher)";
+const USER_AGENT: &str = "Enricher/0.1.2 (https://github.com/stranno/Enricher)";
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 const MAX_ART: u64 = 8 * 1024 * 1024;
 type Tags = BTreeMap<String, String>;

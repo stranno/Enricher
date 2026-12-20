@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 pub struct Settings {
     pub tdl: String,
     pub namespace: String,
+    pub browse_namespace: String,
     pub ffmpeg: String,
     pub ffprobe: String,
     pub flame: String,
@@ -34,7 +35,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            tdl: "tdl.exe".into(), namespace: "default".into(),
+            tdl: "tdl.exe".into(), namespace: "default".into(), browse_namespace: String::new(),
             ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(),
             flame: "flame.exe".into(), threads: 4, parallel: 1,
             split_size: 4, bitrate: 128, use_forumclone: true, recent_limit: 200,
@@ -57,7 +58,10 @@ impl Settings {
         if ![64, 80, 96, 112, 128, 160, 192, 224, 256, 320].contains(&self.bitrate) {
             self.bitrate = 128;
         }
-        if self.namespace.trim().is_empty() { self.namespace = "default".into(); }
+        self.namespace = self.namespace.trim().to_owned();
+        if self.namespace.is_empty() { self.namespace = "default".into(); }
+        self.browse_namespace = self.browse_namespace.trim().to_owned();
+        if self.browse_namespace.eq_ignore_ascii_case(&self.namespace) { self.browse_namespace.clear(); }
     }
 }
 
@@ -118,6 +122,12 @@ pub enum Action {
     Forward { from: Destination, to: Destination },
 }
 impl Action {
+    pub fn is_transfer(&self) -> bool {
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. })
+    }
+    pub fn is_checkpointed_upload(&self) -> bool {
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. })
+    }
     pub fn label(&self) -> String {
         match self {
             Self::Upload { files, to } => format!("Upload {} file(s) → {}", files.len(), to.label),
@@ -134,11 +144,11 @@ impl Action {
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum Status { Pending, Running, Done, Failed, Review }
+pub enum Status { Pending, Running, Paused, Done, Failed, Review }
 impl Status {
     pub fn name(self) -> &'static str {
         match self { Self::Pending => "Queued", Self::Running => "Running", Self::Done => "Done",
-            Self::Failed => "Failed", Self::Review => "Check destination" }
+            Self::Paused => "Paused", Self::Failed => "Failed", Self::Review => "Check destination" }
     }
 }
 

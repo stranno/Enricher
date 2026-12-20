@@ -1,0 +1,342 @@
+//! Persistent, local upload checkpoints. An acknowledgement is recorded only after
+//! ForumClone emits its server-confirmed "Sent" record (or TDL exits successfully).
+//! Never infer a successful send from a percentage or a filename in a chat.
+use crate::model::*;
+use crate::worker::{self, Event};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc::Sender, atomic::{AtomicBool, Ordering}};
+use std::time::UNIX_EPOCH;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct Stamp { bytes: u64, modified_secs: u64, modified_nanos: u32 }
+impl Stamp {
+    fn read(path: &Path) -> Result<Self, String> {
+        let meta = fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        if !meta.is_file() || meta.len() == 0 { return Err(format!("Missing or empty file: {}", path.display())); }
+        let modified = meta.modified().map_err(|e| e.to_string())?.duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?;
+        Ok(Self { bytes: meta.len(), modified_secs: modified.as_secs(), modified_nanos: modified.subsec_nanos() })
+    }
+    fn check(&self, path: &Path) -> Result<(), String> {
+        if Self::read(path)? != *self { Err(format!("Source changed: {}. Remove this job and queue the intended file again after checking Telegram.", path.display())) } else { Ok(()) }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Source { path: PathBuf, stamp: Stamp, music: bool }
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Artifact { path: PathBuf, stamp: Stamp }
+#[derive(Debug, Serialize, Deserialize)]
+struct Plan { version: u32, key: serde_json::Value, sources: Vec<Source> }
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct Receipt { source: usize, variant: usize, part: u64 }
+#[derive(Clone, Debug)]
+struct Item { source: usize, variant: usize, artifact: Artifact }
+impl Item {
+    fn parts(&self, s: &Settings) -> u64 { part_count(self.artifact.stamp.bytes, limit(s)) }
+    fn receipt(&self, part: u64) -> Receipt { Receipt { source: self.source, variant: self.variant, part } }
+    fn name(&self, s: &Settings, part: u64) -> String {
+        let name = filename(&self.artifact.path);
+        if self.parts(s) > 1 { format!("{name}.{part:03}") } else { name }
+    }
+    fn done(&self, s: &Settings, journal: &Journal) -> bool {
+        (1..=self.parts(s)).all(|part| journal.confirmed.contains(&self.receipt(part)))
+    }
+}
+fn limit(s: &Settings) -> u64 {
+    if s.use_forumclone { s.split_size as u64 * 1000 * 1024 * 1024 } else { u64::MAX }
+}
+fn part_count(size: u64, limit: u64) -> u64 { 1 + (size - 1) / limit }
+fn root(id: u64) -> PathBuf { data_root().join("transfers").join(id.to_string()) }
+pub fn cleanup(id: u64) -> Result<(), String> {
+    let path = root(id);
+    if path.exists() { fs::remove_dir_all(path).map_err(|e| e.to_string())?; }
+    Ok(())
+}
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
+    let parent = path.parent().ok_or("Missing checkpoint directory")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut temp, value).map_err(|e| e.to_string())?;
+    temp.flush().map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let file = File::open(path).map_err(|e| e.to_string())?;
+    serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))
+}
+struct Journal { confirmed: BTreeSet<Receipt>, file: File }
+impl Journal {
+    fn open(path: &Path) -> Result<Self, String> {
+        let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path).map_err(|e| e.to_string())?;
+        let mut confirmed = BTreeSet::new();
+        let mut offset = 0u64;
+        {
+            let mut reader = BufReader::new(&file);
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                let size = reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())?;
+                if size == 0 { break; }
+                // A power loss can truncate the last record. Only complete records count.
+                if line.last() != Some(&b'\n') { break; }
+                let receipt: Receipt = serde_json::from_slice(&line).map_err(|e| format!("Invalid upload checkpoint: {e}"))?;
+                confirmed.insert(receipt);
+                offset += size as u64;
+            }
+        }
+        file.set_len(offset).map_err(|e| e.to_string())?;
+        file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        Ok(Self { confirmed, file })
+    }
+    fn record(&mut self, receipt: Receipt) -> Result<(), String> {
+        if self.confirmed.contains(&receipt) { return Ok(()); }
+        let mut line = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        self.file.write_all(&line).map_err(|e| e.to_string())?;
+        self.file.sync_data().map_err(|e| e.to_string())?;
+        self.confirmed.insert(receipt);
+        Ok(())
+    }
+}
+fn pause(stop: &AtomicBool) -> Result<(), String> {
+    if stop.load(Ordering::Relaxed) { Err("Transfer paused before starting next file or part".into()) } else { Ok(()) }
+}
+pub fn run(job: &Job, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<String, String> {
+    let to = match &job.action {
+        Action::Upload { to, .. } | Action::MusicUpload { to, .. } | Action::FolderUpload { to, .. } => to,
+        _ => return Err("Not an upload job".into()),
+    };
+    let dir = root(job.id);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let plan_path = dir.join("plan.json");
+    let key = serde_json::to_value((&job.action, &job.settings)).map_err(|e| e.to_string())?;
+    let plan = if plan_path.exists() {
+        let plan: Plan = read_json(&plan_path)?;
+        if plan.version != 1 || plan.key != key { return Err("Upload checkpoint belongs to a different job/options. Check destination and queue a new job.".into()); }
+        plan
+    } else {
+        pause(stop)?;
+        let (files, music) = match &job.action {
+            Action::Upload { files, .. } => (files.clone(), false),
+            Action::MusicUpload { file, .. } => (vec![file.clone()], true),
+            Action::FolderUpload { roots, recursive, music, .. } => (worker::collect_files(roots, *recursive)?, *music),
+            _ => unreachable!(),
+        };
+        let files = if music { music_sources(files) } else { files };
+        if files.is_empty() { return Err("No files to upload".into()); }
+        let mut sources = Vec::with_capacity(files.len());
+        for path in files {
+            let stamp = Stamp::read(&path)?;
+            sources.push(Source { music: music && is_music(&path), stamp, path });
+        }
+        let plan = Plan { version: 1, key, sources };
+        write_json(&plan_path, &plan)?;
+        plan
+    };
+    let mut journal = Journal::open(&dir.join("confirmed.jsonl"))?;
+    worker::log(tx, ctx, format!("Upload checkpoint: {} sources, {} confirmed files/parts.\n", plan.sources.len(), journal.confirmed.len()));
+    let result = run_plan(job, to, &dir, &plan, &mut journal, tx, ctx, stop);
+    match result {
+        Ok(()) => Ok(format!("All {} source file(s) confirmed ({} Telegram files/parts)", plan.sources.len(), journal.confirmed.len())),
+        Err(e) => Err(format!("{e}\n{} confirmed file/part receipt(s) retained locally. Verify any in-flight sends before retrying.", journal.confirmed.len())),
+    }
+}
+
+fn artifacts(s: &Settings, dir: &Path, source: &Source, index: usize, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<Vec<Artifact>, String> {
+    if !source.music { return Ok(vec![Artifact { path: source.path.clone(), stamp: source.stamp.clone() }]); }
+    let music_dir = dir.join(format!("music-{index}"));
+    let prepared = music_dir.join("prepared.json");
+    if prepared.exists() { return read_json(&prepared); }
+    pause(stop)?;
+    source.stamp.check(&source.path)?;
+    // Only the app's own directory is replaced after an incomplete preparation.
+    if music_dir.exists() { fs::remove_dir_all(&music_dir).map_err(|e| e.to_string())?; }
+    fs::create_dir_all(&music_dir).map_err(|e| e.to_string())?;
+    let outputs = crate::music::prepare(s, &source.path, &music_dir, tx, ctx)?;
+    source.stamp.check(&source.path)?;
+    let mut artifacts = Vec::new();
+    for path in outputs { artifacts.push(Artifact { stamp: Stamp::read(&path)?, path }); }
+    write_json(&prepared, &artifacts)?;
+    Ok(artifacts)
+}
+
+fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
+    let s = &job.settings;
+    // Bounded batches give same-session queries a chance between uploads, without
+    // giving up the configured concurrency for normal (non-split) files.
+    let max_batch = (s.parallel as usize * 4).clamp(4, 32);
+    let mut batch = Vec::<Item>::new();
+    let mut names = BTreeSet::<String>::new();
+    for (index, source) in plan.sources.iter().enumerate() {
+        pause(stop)?;
+        if source.music && !batch.is_empty() {
+            send_batch(s, to, &batch, journal, tx, ctx, stop)?;
+            batch.clear(); names.clear();
+        }
+        let prepared = artifacts(s, dir, source, index, tx, ctx, stop)?;
+        for (variant, artifact) in prepared.into_iter().enumerate() {
+            let item = Item { source: index, variant, artifact };
+            if item.done(s, journal) {
+                worker::log(tx, ctx, format!("Already confirmed; skipping {}\n", filename(&item.artifact.path)));
+                continue;
+            }
+            source.stamp.check(&source.path)?;
+            item.artifact.stamp.check(&item.artifact.path)?;
+            if item.parts(s) > 1 {
+                if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; batch.clear(); names.clear(); }
+                if (1..=item.parts(s)).any(|p| journal.confirmed.contains(&item.receipt(p))) {
+                    resume_parts(s, to, dir, &item, journal, tx, ctx, stop)?;
+                } else { send_batch(s, to, std::slice::from_ref(&item), journal, tx, ctx, stop)?; }
+            } else {
+                let name = filename(&item.artifact.path).to_lowercase();
+                // ForumClone receipts contain the basename, not its full path. Do not mix collisions.
+                if batch.len() >= max_batch || names.contains(&name) {
+                    send_batch(s, to, &batch, journal, tx, ctx, stop)?;
+                    batch.clear(); names.clear();
+                }
+                batch.push(item); names.insert(name);
+            }
+        }
+        if source.music {
+            if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; batch.clear(); names.clear(); }
+            // Retain the small prepared manifest across interruptions but release large files once all variants are confirmed.
+            let prepared: Vec<Artifact> = read_json(&dir.join(format!("music-{index}")).join("prepared.json"))?;
+            for artifact in prepared { let _ = fs::remove_file(artifact.path); }
+        }
+    }
+    if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; }
+    Ok(())
+}
+fn send_batch(s: &Settings, to: &Destination, batch: &[Item], journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
+    if batch.is_empty() { return Ok(()); }
+    let paths: Vec<_> = batch.iter().map(|i| i.artifact.path.clone()).collect();
+    let mut offset = 0;
+    for paths in worker::upload_batches(&paths) {
+        pause(stop)?;
+        let items = &batch[offset..offset+paths.len()];
+        offset += paths.len();
+        let mut expected = BTreeMap::<String, Receipt>::new();
+        for item in items {
+            item.artifact.stamp.check(&item.artifact.path)?;
+            for part in 1..=item.parts(s) {
+                if expected.insert(item.name(s, part), item.receipt(part)).is_some() { return Err("Ambiguous filenames in upload batch".into()); }
+            }
+        }
+        let total = items.iter().map(|i| i.artifact.stamp.bytes).sum();
+        send(s, to, paths, total, false, &expected, journal, tx, ctx, stop)?;
+    }
+    Ok(())
+}
+
+fn send(s: &Settings, to: &Destination, paths: &[PathBuf], total: u64, document: bool, expected: &BTreeMap<String, Receipt>, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
+    pause(stop)?;
+    let _ = tx.send(Event::Batch { total });
+    let mut c = worker::tdl(s)?;
+    if s.use_forumclone {
+        c.args(["forumclone", "upload"]);
+        worker::target_args(&mut c, to); worker::transfer_args(&mut c, s);
+        c.arg("--split-size").arg(s.split_size.to_string()).arg("--apply");
+        if document { c.arg("--document"); }
+        for file in paths { c.arg("-p").arg(file); }
+    } else {
+        c.arg("up"); worker::target_args(&mut c, to); worker::transfer_args(&mut c, s);
+        for file in paths { c.arg("-p").arg(worker::csv_path(file)); }
+    }
+    let result = worker::transfer(s, &mut c, tx, ctx, stop, &mut |name| {
+        if s.use_forumclone {
+            if let Some(receipt) = expected.get(name) { journal.record(*receipt)?; }
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        let pending: Vec<_> = expected.iter().filter(|(_, receipt)| !journal.confirmed.contains(*receipt)).map(|(name, _)| name.as_str()).collect();
+        let names = pending.iter().take(24).copied().collect::<Vec<_>>().join("; ");
+        worker::log(tx, ctx, format!("Unconfirmed entries in this batch ({}): {}{}\n", pending.len(), names, if pending.len() > 24 { "; …" } else { "" }));
+        return Err(format!("{e}\nUnconfirmed in current batch ({}): {names}", pending.len()));
+    }
+    // ForumClone's successful exit means all planned files were server-confirmed.
+    // Standard TDL lacks the same per-part acknowledgement log: record only on success.
+    for receipt in expected.values() { journal.record(*receipt)?; }
+    Ok(())
+}
+
+fn resume_parts(s: &Settings, to: &Destination, dir: &Path, item: &Item, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
+    let count = item.parts(s);
+    let chunk = limit(s);
+    let mut input = File::open(&item.artifact.path).map_err(|e| e.to_string())?;
+    worker::log(tx, ctx, format!("Resuming split file {}: only unconfirmed parts will be staged and sent.\n", filename(&item.artifact.path)));
+    // A previous crash may leave this one temporary chunk behind. The original source is never changed.
+    let staging = dir.join("resume-part");
+    if staging.exists() { fs::remove_dir_all(&staging).map_err(|e| e.to_string())?; }
+    fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+    for part in 1..=count {
+        pause(stop)?;
+        let receipt = item.receipt(part);
+        let name = item.name(s, part);
+        if journal.confirmed.contains(&receipt) { worker::log(tx, ctx, format!("Already confirmed; skipping {name}\n")); continue; }
+        item.artifact.stamp.check(&item.artifact.path)?;
+        let offset = (part - 1) * chunk;
+        let size = (item.artifact.stamp.bytes - offset).min(chunk);
+        let free = fs2::available_space(&staging).map_err(|e| e.to_string())?;
+        if free < size { return Err(format!("Resuming {name} requires {} of temporary disk space", bytes(size))); }
+        let temp = tempfile::tempdir_in(&staging).map_err(|e| e.to_string())?;
+        let path = temp.path().join(&name);
+        input.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+        let mut out = File::create(&path).map_err(|e| e.to_string())?;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut remaining = size;
+        while remaining != 0 {
+            pause(stop)?;
+            let n = remaining.min(buffer.len() as u64) as usize;
+            input.read_exact(&mut buffer[..n]).map_err(|e| e.to_string())?;
+            out.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
+            remaining -= n as u64;
+        }
+        out.sync_all().map_err(|e| e.to_string())?;
+        drop(out);
+        item.artifact.stamp.check(&item.artifact.path)?;
+        let expected = BTreeMap::from([(name, receipt)]);
+        // Force binary document and keep the exact ForumClone suffix; it is <= split limit.
+        send(s, to, &[path], size, true, &expected, journal, tx, ctx, stop)?;
+    }
+    let _ = fs::remove_dir_all(staging);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn checkpoint_survives_reopen_and_ignores_torn_last_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let receipt = Receipt { source: 0, variant: 1, part: 7 };
+        { let mut j = Journal::open(&path).unwrap(); j.record(receipt).unwrap(); j.record(receipt).unwrap(); }
+        OpenOptions::new().append(true).open(&path).unwrap().write_all(b"{\"source\":").unwrap();
+        let mut j = Journal::open(&path).unwrap();
+        assert_eq!(j.confirmed.len(), 1);
+        assert!(j.confirmed.contains(&receipt));
+        j.record(Receipt { part: 8, ..receipt }).unwrap();
+        drop(j);
+        assert_eq!(Journal::open(&path).unwrap().confirmed.len(), 2);
+    }
+    #[test]
+    fn split_names_match_forumclone_and_skip_confirmed_parts() {
+        let s = Settings { split_size: 2, ..Settings::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let item = Item { source: 0, variant: 0, artifact: Artifact { path: PathBuf::from("film.mkv"), stamp: Stamp {bytes: limit(&s)*2 + 1, modified_secs: 1, modified_nanos: 0 } } };
+        assert_eq!(item.parts(&s), 3);
+        assert_eq!(item.name(&s, 2), "film.mkv.002");
+        let mut journal = Journal::open(&dir.path().join("receipts")).unwrap();
+        for p in [1, 3] { journal.record(item.receipt(p)).unwrap(); }
+        assert!(!item.done(&s, &journal));
+        assert_eq!((1..=item.parts(&s)).filter(|&p| !journal.confirmed.contains(&item.receipt(p))).collect::<Vec<_>>(), vec![2]);
+        journal.record(item.receipt(2)).unwrap();
+        assert!(item.done(&s, &journal));
+    }
+}

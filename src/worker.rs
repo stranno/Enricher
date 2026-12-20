@@ -4,7 +4,7 @@ use std::fs;
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use std::thread;
@@ -58,18 +58,18 @@ pub(crate) fn exe(program: &str) -> Result<Command, String> {
     Ok(cmd)
 }
 
-fn tdl(s: &Settings) -> Result<Command, String> {
+pub(crate) fn tdl(s: &Settings) -> Result<Command, String> {
     let mut c = exe(&s.tdl)?;
     c.args(["-n", &s.namespace, "--reconnect-timeout"]).arg(format!("{}s", s.reconnect_secs));
     if !s.ntp.is_empty() { c.args(["--ntp", &s.ntp]); }
     if s.tdl_debug { c.arg("--debug"); }
     Ok(c)
 }
-fn target_args(c: &mut Command, target: &Destination) {
+pub(crate) fn target_args(c: &mut Command, target: &Destination) {
     c.arg("-c").arg(target.chat.to_string());
     if let Some(t) = target.topic { c.arg("--topic").arg(t.to_string()); }
 }
-fn transfer_args(c: &mut Command, s: &Settings) {
+pub(crate) fn transfer_args(c: &mut Command, s: &Settings) {
     c.arg("-t").arg(s.threads.to_string()).arg("-l").arg(s.parallel.to_string());
 }
 
@@ -99,18 +99,31 @@ pub(crate) fn log(tx: &Sender<Event>, ctx: &eframe::egui::Context, message: impl
 }
 
 pub(crate) fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
+    streamed_inner(c, tx, ctx, None, &mut |_| Ok(()))
+}
+
+pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context,
+    stop: &AtomicBool, ack: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+    let _permit = crate::session::acquire(&s.namespace, false, stop, || log(tx, ctx, "Waiting for Telegram query to finish…\n"))?;
+    if stop.load(Ordering::Relaxed) { return Err("Transfer paused before sending".into()); }
+    streamed_inner(c, tx, ctx, Some(stop), ack)
+}
+
+fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context,
+    stop: Option<&AtomicBool>, ack: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let program = c.get_program().to_string_lossy().into_owned();
     log(tx, ctx, format!("\nRunning {program}\n"));
-    let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
-        .map_err(|e| format!("Cannot start {program}: {e}"))?;
-    fn pump<R: Read + Send + 'static>(mut r: R, tx: Sender<Event>, ctx: eframe::egui::Context)
-        -> thread::JoinHandle<()>
-    {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, tree) = if stop.is_some() {
+        let (child, tree) = crate::process::Tree::spawn(c).map_err(|e| format!("Cannot start controlled transfer {program}: {e}"))?;
+        (child, Some(tree))
+    } else { (c.spawn().map_err(|e| format!("Cannot start {program}: {e}"))?, None) };
+    let (confirmed, confirmations) = mpsc::channel::<String>();
+    fn pump<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, confirmed: Sender<String>)
+        -> thread::JoinHandle<()> {
         thread::spawn(move || {
-            // Preserve multi-byte UTF-8 characters across reads, and keep progress updates visible.
-            let mut reader = std::io::BufReader::new(&mut r);
+            let mut reader = std::io::BufReader::new(r);
             let mut bytes = Vec::new();
-            use std::io::BufRead;
             loop {
                 bytes.clear();
                 match reader.read_until(b'\n', &mut bytes) {
@@ -122,21 +135,56 @@ pub(crate) fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::
                                 let _ = tx.send(Event::Progress { name, current, total });
                             }
                             if let Some(name) = parse_confirmation(line) {
-                                let _ = tx.send(Event::Confirmed { name });
+                                let _ = tx.send(Event::Confirmed { name: name.clone() });
+                                let _ = confirmed.send(name);
                             }
                         }
                         log(&tx, &ctx, decoded);
-                    },
+                    }
                 }
             }
         })
     }
-    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone());
-    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone());
-    let status = child.wait().map_err(|e| e.to_string());
-    let _ = a.join();
-    let _ = b.join();
+    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone(), confirmed.clone());
+    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone(), confirmed.clone());
+    drop(confirmed);
+    let mut ack_error = None;
+    let mut interrupted = false;
+    let mut stop_failed = false;
+    let mut drain = || {
+        for name in confirmations.try_iter() {
+            if ack_error.is_none() {
+                if let Err(e) = ack(&name) { ack_error = Some(e); }
+            }
+        }
+    };
+    let status = if stop.is_none() {
+        child.wait().map_err(|e| e.to_string())
+    } else { loop {
+        drain();
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {},
+            Err(e) => { if let Some(tree) = &tree { let _ = tree.stop(&mut child); } break Err(e.to_string()); }
+        }
+        if !interrupted && !stop_failed && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            if let Some(tree) = &tree {
+                match tree.stop(&mut child) {
+                    Ok(()) => { interrupted = true; log(tx, ctx, "Transfer stopped; collecting remaining confirmations…\n"); },
+                    Err(e) => { stop_failed = true; log(tx, ctx, format!("Cannot stop process tree: {e}; waiting for it to exit safely.\n")); }
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(60));
+    } };
+    // The Windows Job Object owns descendants. Close it before joining pipe readers
+    // only after the root has exited; on interruption this also closes any descendant pipes.
+    drop(tree);
+    let _ = a.join(); let _ = b.join();
+    drain(); drop(drain);
+    if let Some(e) = ack_error { return Err(format!("Cannot save transfer checkpoint: {e}. Inspect destination before retrying.")); }
     let status = status?;
+    if interrupted { return Err("Transfer paused; any unconfirmed in-flight send must be checked before resuming.".into()); }
     if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}. See the activity log.")) }
 }
 
@@ -151,7 +199,7 @@ fn ensure_file(p: &Path) -> Result<(), String> {
 
 // TDL's -p uses CSV string slices; quote an individual value containing commas.
 // ForumClone uses a repeated path argument and receives its raw path directly.
-fn csv_path(path: &Path) -> OsString {
+pub(crate) fn csv_path(path: &Path) -> OsString {
     let x = path.to_string_lossy();
     if x.contains(',') || x.contains('"') || x.contains('\n') {
         format!("\"{}\"", x.replace('"', "\"\"")).into()
@@ -263,37 +311,8 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
         Work::Job(j) => {
             let s = &j.settings;
             let detail = match &j.action {
-                Action::Upload { files, to } => {
-                    upload(s, files, to, tx, ctx)?;
-                    format!("Sent {} file(s)", files.len())
-                }
-                Action::MusicUpload { file, to } => {
-                    let count = music_upload(s, file, to, tx, ctx)?;
-                    format!("Sent {} music variant(s) for {}", count, filename(file))
-                }
-                Action::FolderUpload { roots, to, recursive, music } => {
-                    let files = collect_files(roots, *recursive)?;
-                    let files = if *music { music_sources(files) } else { files };
-                    let total = files.len();
-                    if total == 0 { return Err("No files found in selected directories".into()); }
-                    log(tx, ctx, format!("Resolved directory selection: {total} file(s)\n"));
-                    let mut raw = Vec::new();
-                    let mut count = 0usize;
-                    for file in files {
-                        if *music && is_music(&file) {
-                            if !raw.is_empty() {
-                                upload(s, &raw, to, tx, ctx)?;
-                                count += raw.len();
-                                raw.clear();
-                            }
-                            count += music_upload(s, &file, to, tx, ctx)?;
-                        } else { raw.push(file); }
-                    }
-                    if !raw.is_empty() {
-                        upload(s, &raw, to, tx, ctx)?;
-                        count += raw.len();
-                    }
-                    format!("Sent {count} file(s) from {total} sources")
+                Action::Upload { .. } | Action::MusicUpload { .. } | Action::FolderUpload { .. } => {
+                    crate::upload::run(&j, tx, ctx, cancel)?
                 }
                 Action::FolderTopics { root, to, recursive } => {
                     if !root.is_dir() { return Err("Folder no longer exists".into()); }
@@ -303,7 +322,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                     if !recursive { c.arg("--no-recursive"); }
                     transfer_args(&mut c, s);
                     c.arg("--apply");
-                    streamed(&mut c, tx, ctx)?;
+                    transfer(s, &mut c, tx, ctx, cancel, &mut |_| Ok(()))?;
                     "Folder-to-topic upload completed (original files)".into()
                 }
                 Action::Enrich { file, folder } => crate::music::export(s, file, folder, tx, ctx)?,
@@ -316,7 +335,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                     let mut c = tdl(s)?;
                     c.arg("dl").arg("-f").arg(&path).arg("-d").arg(folder);
                     transfer_args(&mut c, s);
-                    streamed(&mut c, tx, ctx)?;
+                    transfer(s, &mut c, tx, ctx, cancel, &mut |_| Ok(()))?;
                     format!("Download completed: {}", folder.display())
                 }
                 Action::Probe { file } => {
@@ -349,47 +368,13 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                     if namespace_hex.len() > 100 { return Err("Namespace too long for checkpoint name".into()); }
                     let checkpoint = checkpoint_dir.join(format!("{}-{}-{}-{}-{}.json", namespace_hex, from.chat, from.topic.unwrap_or(0), to.chat, topic));
                     c.arg("--state").arg(checkpoint).arg("--apply");
-                    streamed(&mut c, tx, ctx)?;
+                    transfer(s, &mut c, tx, ctx, cancel, &mut |_| Ok(()))?;
                     "ForumClone forward completed".into()
                 }
             };
             Ok(Outcome::Job { id: j.id, detail })
         }
     }
-}
-
-fn upload(s: &Settings, files: &[PathBuf], to: &Destination, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
-    if files.is_empty() { return Err("Empty upload".into()); }
-    for file in files { ensure_file(file)?; }
-    for batch in upload_batches(files) {
-        let total = batch.iter().filter_map(|p| fs::metadata(p).ok()).map(|m| m.len()).sum();
-        // Repeated basenames cannot be safely aggregated by the human-readable progress lines.
-        let unique: std::collections::BTreeSet<_> = batch.iter().map(|p| filename(p).to_lowercase()).collect();
-        let _ = tx.send(Event::Batch { total: if unique.len() == batch.len() { total } else { 0 } });
-        let mut c = tdl(s)?;
-        if s.use_forumclone {
-            c.args(["forumclone", "upload"]);
-            target_args(&mut c, to);
-            transfer_args(&mut c, s);
-            c.arg("--split-size").arg(s.split_size.to_string()).arg("--apply");
-            for file in batch { c.arg("-p").arg(file); }
-        } else {
-            c.arg("up");
-            target_args(&mut c, to);
-            transfer_args(&mut c, s);
-            for file in batch { c.arg("-p").arg(csv_path(file)); }
-        }
-        streamed(&mut c, tx, ctx)?;
-    }
-    Ok(())
-}
-
-fn music_upload(s: &Settings, file: &Path, to: &Destination, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<usize, String> {
-    let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
-    // Prepare and validate the entire pair before the first byte is uploaded.
-    let files = crate::music::prepare(s, file, tmp.path(), tx, ctx)?;
-    upload(s, &files, to, tx, ctx)?;
-    Ok(files.len())
 }
 
 fn is_reparse(meta: &fs::Metadata) -> bool {
@@ -403,7 +388,7 @@ fn is_reparse(meta: &fs::Metadata) -> bool {
     false
 }
 
-fn collect_files(roots: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn collect_files(roots: &[PathBuf], recursive: bool) -> Result<Vec<PathBuf>, String> {
     let mut files = std::collections::BTreeSet::new();
     let mut stack: Vec<(PathBuf, usize)> = roots.iter().cloned().map(|p| (p, 0)).collect();
     while let Some((path, depth)) = stack.pop() {
@@ -437,9 +422,9 @@ fn parse_progress(line: &str) -> Option<(String, u64, u64)> {
     Some((name.to_owned(), current, total))
 }
 fn parse_confirmation(line: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix("Sent \"")?;
-    let (name, _) = rest.rsplit_once("\" -> ")?;
-    Some(name.to_owned())
+    let rest = line.trim().strip_prefix("Sent ")?;
+    let (quoted, _) = rest.rsplit_once(" -> ")?;
+    serde_json::from_str::<String>(quoted).ok()
 }
 
 fn connection_error(error: &str) -> String {
@@ -448,11 +433,12 @@ fn connection_error(error: &str) -> String {
     } else { error.to_owned() }
 }
 
-// Only read-only TDL operations use this cancellable watchdog. Never kill a write process
-// automatically, since Telegram may have accepted files before the process acknowledges them.
+// Read-only queries wait for the namespace, not the entire queue. A second authenticated
+// namespace can use a separate Bolt database and query concurrently.
 fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
     cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String>
 {
+    let _permit = crate::session::acquire(&s.namespace, true, cancel, || log(tx, ctx, "Query queued: waiting for current TDL batch (same session)…\n"))?;
     log(tx, ctx, format!("Reading Telegram · session {} · NTP {} · timeout {}s\n",
         s.namespace, if s.ntp.is_empty() { "system clock" } else { &s.ntp }, s.query_secs));
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
@@ -511,7 +497,7 @@ fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::
     Ok(stdout)
 }
 
-fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
+pub(crate) fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
     let mut result = Vec::new();
     let mut start = 0;
     let mut size = 0;

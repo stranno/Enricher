@@ -2,6 +2,9 @@
 
 mod model;
 mod music;
+mod process;
+mod session;
+mod upload;
 mod worker;
 
 use eframe::egui::{self, Color32, RichText};
@@ -169,6 +172,39 @@ impl RemoteTab {
     }
 }
 
+fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded: bool, selected: bool, name: &str, id: &str, icon: &str) -> (bool, bool) {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), egui::Sense::click());
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let visuals = ui.visuals();
+    if selected { painter.rect_filled(rect, 3.0, visuals.selection.bg_fill); }
+    else if response.hovered() { painter.rect_filled(rect, 3.0, visuals.widgets.hovered.bg_fill); }
+    let start = rect.left() + 6.0 + depth as f32 * 23.0;
+    if depth > 0 {
+        let x = rect.left() + 14.0;
+        let stroke = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+        painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], stroke);
+        painter.line_segment([egui::pos2(x, rect.center().y), egui::pos2(start, rect.center().y)], stroke);
+    }
+    let arrow = egui::Rect::from_min_size(egui::pos2(start, rect.top()), egui::vec2(20.0, rect.height()));
+    if expandable {
+        painter.text(arrow.center(), egui::Align2::CENTER_CENTER, if expanded { "▾" } else { "▸" }, egui::FontId::proportional(14.0), visuals.text_color());
+    }
+    let icon_pos = egui::pos2(start + 23.0, rect.center().y);
+    painter.text(icon_pos, egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(14.0), ACCENT);
+    let color = if selected { visuals.selection.stroke.color } else { visuals.text_color() };
+    let id_galley = painter.layout_no_wrap(id.to_owned(), egui::FontId::monospace(11.0), Color32::GRAY);
+    let id_x = rect.right() - id_galley.size().x - 6.0;
+    if id_x > icon_pos.x + 60.0 {
+        painter.galley(egui::pos2(id_x, rect.center().y - id_galley.size().y * 0.5), id_galley, Color32::GRAY);
+    }
+    let label_rect = egui::Rect::from_min_max(egui::pos2(icon_pos.x + 22.0, rect.top()), egui::pos2((id_x - 7.0).max(icon_pos.x + 22.0), rect.bottom()));
+    painter.with_clip_rect(label_rect.intersect(rect)).text(label_rect.left_center(), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), color);
+    let clicked = response.clicked();
+    let toggle = clicked && expandable && response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
+    response.on_hover_text(format!("{name} · {id}"));
+    (clicked && !toggle, toggle)
+}
+
 struct TransferProgress {
     files: BTreeMap<String, (u64, u64, bool)>,
     total: u64,
@@ -192,7 +228,11 @@ struct App {
     active: Option<String>,
     active_job: Option<u64>,
     cancel: Option<Arc<AtomicBool>>,
-    can_cancel: bool,
+    read_tx: Sender<Event>,
+    read_rx: Receiver<Event>,
+    read_active: Option<String>,
+    read_cancel: Option<Arc<AtomicBool>>,
+    stopping_transfer: bool,
     progress: TransferProgress,
     running: bool,
     log: String,
@@ -227,9 +267,10 @@ impl App {
         let next_tab = remote_tabs.len() as u64 + 1;
         let draft = state.settings.clone();
         let (tx, rx) = mpsc::channel();
+        let (read_tx, read_rx) = mpsc::channel();
         Self { store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
-            cancel: None, can_cancel: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
+            cancel: None, read_tx, read_rx, read_active: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft }
     }
 
@@ -257,14 +298,33 @@ impl App {
         }
     }
 
-    fn start_work(&mut self, ctx: &egui::Context, work: Work, label: String, id: Option<u64>) {
+    fn start_work(&mut self, ctx: &egui::Context, mut work: Work, label: String, id: Option<u64>) {
+        let settings = match &mut work {
+            Work::Chats(s) | Work::Browse { settings: s, .. } => Some(s),
+            _ => None,
+        };
+        if let Some(settings) = settings {
+            if self.read_active.is_some() { return; }
+            if !settings.browse_namespace.is_empty() {
+                settings.namespace = settings.browse_namespace.clone();
+            }
+            self.append_log(&format!("\n--- {label} (read session {}) ---\n", settings.namespace));
+            self.read_active = Some(label);
+            self.read_cancel = Some(worker::start(work, self.read_tx.clone(), ctx.clone()));
+            return;
+        }
         if self.active.is_some() { return; }
         self.active = Some(label.clone());
         self.active_job = id;
         self.append_log(&format!("\n--- {label} ---\n"));
-        self.can_cancel = matches!(&work, Work::Chats(_) | Work::Browse { .. });
+        self.stopping_transfer = false;
         self.progress = TransferProgress::default();
         self.cancel = Some(worker::start(work, self.tx.clone(), ctx.clone()));
+    }
+
+    fn busy(&self) -> bool { self.active.is_some() || self.read_active.is_some() }
+    fn transfer_active(&self) -> bool {
+        self.active_job.and_then(|id| self.state.jobs.iter().find(|j| j.id == id)).is_some_and(|j| j.action.is_transfer())
     }
 
     fn enqueue(&mut self, actions: Vec<Action>) {
@@ -282,8 +342,14 @@ impl App {
     }
 
     fn handle_events(&mut self, ctx: &egui::Context) {
-        for _ in 0..256 {
-            let event = match self.rx.try_recv() { Ok(e) => e, Err(_) => break };
+        // Interleave channels so a high-volume upload log cannot starve navigation.
+        for i in 0..512 {
+            let next = if i % 2 == 0 {
+                self.read_rx.try_recv().map(|e| (true, e)).or_else(|_| self.rx.try_recv().map(|e| (false, e)))
+            } else {
+                self.rx.try_recv().map(|e| (false, e)).or_else(|_| self.read_rx.try_recv().map(|e| (true, e)))
+            };
+            let (read, event) = match next { Ok(e) => e, Err(_) => break };
             match event {
                 Event::Log(line) => self.append_log(&line),
                 Event::Batch { total } => self.progress = TransferProgress { total, ..TransferProgress::default() },
@@ -295,10 +361,17 @@ impl App {
                     if let Some(row) = self.progress.files.get_mut(&name) { row.2 = true; }
                 }
                 Event::Done(result) => {
-                    let job_id = self.active_job.take();
-                    self.active = None;
-                    self.can_cancel = false;
-                    self.cancel = None;
+                    let paused = !read && self.stopping_transfer;
+                    let job_id = if read {
+                        self.read_active = None;
+                        self.read_cancel = None;
+                        None
+                    } else {
+                        self.active = None;
+                        self.cancel = None;
+                        self.stopping_transfer = false;
+                        self.active_job.take()
+                    };
                     match result {
                         Ok(Outcome::Chats(chats)) => {
                             self.chats = chats;
@@ -341,32 +414,40 @@ impl App {
                             }
                             self.notice = detail.clone();
                             self.append_log(&format!("\n{detail}\n"));
-                            self.persist();
+                            if self.persist() {
+                                if let Err(e) = upload::cleanup(id) { self.append_log(&format!("Checkpoint cleanup: {e}\n")); }
+                            }
                             for tab in &mut self.local_tabs { tab.refresh(); }
                         }
                         Err(error) => {
-                            self.running = false;
+                            if !read { self.running = false; }
                             if let Some(id) = job_id {
                                 if let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) {
-                                    job.status = if matches!(&job.action, Action::Upload { .. } | Action::MusicUpload { .. } | Action::FolderUpload { .. } | Action::FolderTopics { .. } | Action::Forward { .. } | Action::Download { .. }) { Status::Review } else { Status::Failed };
+                                    job.status = if paused && job.action.is_transfer() { Status::Paused } else if job.action.is_transfer() { Status::Review } else { Status::Failed };
                                     job.detail = error.clone();
                                 }
                                 self.persist();
                             }
-                            self.notice = format!("Operation failed: {}", error.lines().next().unwrap_or(&error));
+                            self.notice = format!("{}: {}", if paused { "Paused" } else { "Operation failed" }, error.lines().next().unwrap_or(&error));
                             self.append_log(&format!("\nERROR: {error}\n"));
                         }
                     }
                 }
             }
         }
-        if self.active.is_some() {
+        if self.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
     fn tick_queue(&mut self, ctx: &egui::Context) {
         if !self.running || self.active.is_some() { return; }
+        // Paused/review jobs are not silently skipped when the user resumes a queue.
+        if self.state.jobs.iter().any(|j| j.status == Status::Paused || j.status == Status::Review) {
+            self.running = false;
+            self.notice = "Resolve paused or uncertain transfers before continuing the queue.".into();
+            return;
+        }
         if let Some(idx) = self.state.jobs.iter().position(|j| j.status == Status::Pending) {
             self.state.jobs[idx].status = Status::Running;
             self.state.jobs[idx].detail.clear();
@@ -389,31 +470,37 @@ impl App {
                 ui.label(RichText::new("ENRICHER").size(23.0).strong().color(ACCENT));
                 ui.label(RichText::new(VERSION).small().color(Color32::GRAY));
                 ui.separator();
-                if ui.add_enabled(self.active.is_none(), egui::Button::new("Connect / refresh chats")).clicked() {
+                if ui.add_enabled(self.read_active.is_none(), egui::Button::new("Connect / refresh chats")).clicked() {
                     let s = self.state.settings.clone();
                     self.start_work(ctx, Work::Chats(s), "Reading Telegram dialogs".into(), None);
                 }
-                if ui.add_enabled(self.active.is_none(), egui::Button::new("Settings")).clicked() {
+                if ui.add_enabled(!self.busy(), egui::Button::new("Settings")).clicked() {
                     self.draft = self.state.settings.clone();
                     self.settings_open = true;
                 }
-                if ui.add_enabled(self.active.is_none(), egui::Button::new("Check tools")).clicked() {
+                if ui.add_enabled(!self.busy(), egui::Button::new("Check tools")).clicked() {
                     self.start_work(ctx, Work::Tools(self.state.settings.clone()), "Checking tools".into(), None);
                 }
-                if self.can_cancel && ui.button("Cancel query").clicked() {
-                    if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
+                if self.read_active.is_some() && ui.button("Cancel query").clicked() {
+                    if let Some(cancel) = &self.read_cancel { cancel.store(true, Ordering::Relaxed); }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("Session: {}", self.state.settings.namespace));
-                    if self.active.is_some() { ui.spinner(); }
+                    if self.busy() { ui.spinner(); }
                 });
             });
         });
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(if self.active.is_some() { "BUSY" } else { "READY" }).small().color(ACCENT).strong());
+                ui.label(RichText::new(if self.busy() { "BUSY" } else { "READY" }).small().color(ACCENT).strong());
                 ui.separator();
-                ui.add(egui::Label::new(self.active.as_deref().unwrap_or(&self.notice)).truncate());
+                let status = match (&self.active, &self.read_active) {
+                    (Some(job), Some(read)) => format!("{job}  |  {read}"),
+                    (Some(job), None) => job.clone(),
+                    (None, Some(read)) => read.clone(),
+                    (None, None) => self.notice.clone(),
+                };
+                ui.add(egui::Label::new(&status).truncate()).on_hover_text(status);
             });
         });
     }
@@ -611,7 +698,7 @@ impl App {
             .filter_map(|(_, t)| t.destination.clone().filter(|d| d.topic.is_some())).collect::<Vec<_>>();
         let mut work = None;
         let mut actions = vec![];
-        let is_busy = self.active.is_some() || self.running;
+        let is_busy = self.read_active.is_some();
         let settings = self.state.settings.clone();
         let local_folder = self.local_tabs[self.local_active].folder.clone();
         let tab = &mut self.remote_tabs[self.remote_active];
@@ -631,7 +718,7 @@ impl App {
                 }
             }
         }
-        let tree_height = (ui.available_height() * 0.38).clamp(84.0, 245.0);
+        let tree_height = (ui.available_height() * 0.44).clamp(96.0, 300.0);
         let mut choice = None;
         let mut group = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -639,29 +726,31 @@ impl App {
                 .auto_shrink([false, false]).show_rows(ui, 25.0, rows.len(), |ui, range| {
                     for i in range {
                         let (chat, topic) = rows[i];
-                        ui.horizontal(|ui| {
-                            if let Some(topic) = topic {
-                                ui.add_space(28.0);
-                                let label = format!("{} · #{}", topic.title, topic.id);
-                                let selected = tab.destination.as_ref().is_some_and(|d| d.chat == chat.id && d.topic == Some(topic.id));
-                                let width = ui.available_width();
-                                if ui.add_sized([width, 23.0], egui::SelectableLabel::new(selected, &label)).on_hover_text(label).clicked() {
-                                    choice = Some(Destination { chat: chat.id, topic: Some(topic.id), label: format!("{} / {}", chat.name(), topic.title) });
-                                }
-                            } else {
-                                if !chat.topics.is_empty() {
-                                    if ui.small_button(if tab.expanded.contains(&chat.id) { "▼" } else { "▶" }).clicked() {
-                                        if !tab.expanded.remove(&chat.id) { tab.expanded.insert(chat.id); }
-                                        dirty = true;
-                                    }
-                                } else { ui.add_space(22.0); }
-                                let label = format!("{} · {} · {}", chat.name(), chat.kind, chat.id);
-                                let selected = tab.chat == Some(chat.id) && tab.destination.as_ref().is_none_or(|d| d.topic.is_none());
-                                let width = ui.available_width();
-                                if ui.add_sized([width, 23.0], egui::SelectableLabel::new(selected, &label)).on_hover_text(label).clicked() {
-                                    if chat.topics.is_empty() {
-                                        choice = Some(Destination { chat: chat.id, topic: None, label: chat.name() });
-                                    } else { group = Some(chat.id); }
+                        ui.push_id((chat.id, topic.map(|t| t.id)), |ui| {
+                            let depth = if topic.is_some() { 1 } else { 0 };
+                            let expandable = topic.is_none() && !chat.topics.is_empty();
+                            let expanded = tab.expanded.contains(&chat.id);
+                            let selected = match topic {
+                                Some(t) => tab.destination.as_ref().is_some_and(|d| d.chat == chat.id && d.topic == Some(t.id)),
+                                None => tab.chat == Some(chat.id) && tab.destination.as_ref().is_none_or(|d| d.topic.is_none()),
+                            };
+                            let (name, id, icon) = match topic {
+                                Some(t) => (t.title.clone(), format!("#{}", t.id), "#"),
+                                None => (chat.name(), chat.id.to_string(), if expandable { "▣" } else if chat.kind == "channel" { "◈" } else { "□" }),
+                            };
+                            let (click, toggle) = telegram_tree_row(ui, depth, expandable, expanded || !tree_filter.is_empty(), selected, &name, &id, icon);
+                            if toggle && expandable {
+                                if !tab.expanded.remove(&chat.id) { tab.expanded.insert(chat.id); }
+                                dirty = true;
+                            }
+                            if click {
+                                if let Some(t) = topic {
+                                    choice = Some(Destination { chat: chat.id, topic: Some(t.id), label: format!("{} / {}", chat.name(), t.title) });
+                                } else if expandable {
+                                    // The root is a tree folder, never an ambiguous upload target.
+                                    group = Some(chat.id);
+                                } else {
+                                    choice = Some(Destination { chat: chat.id, topic: None, label: chat.name() });
                                 }
                             }
                         });
@@ -743,8 +832,7 @@ impl App {
                 });
             });
         } else {
-            ui.label("Select a channel or expand a group and select its exact topic.");
-            if tab.chat.is_some() { ui.label("The group root is also available for the folder-to-topic upload action."); }
+            ui.label(if tab.chat.is_some() { "Select a topic in the expanded group." } else { "Select a channel or group in the tree." });
         }
         if dirty { self.persist(); }
         if let Some(work) = work { self.start_work(ctx, work, "Reading selected Telegram location".into(), None); }
@@ -753,22 +841,31 @@ impl App {
 
     fn queue_panel(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("queue").resizable(true).default_height(245.0).min_height(155.0).show(ctx, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("Transfer & enrichment queue");
                 let pending = self.state.jobs.iter().filter(|j| j.status == Status::Pending).count();
                 let complete = self.state.jobs.iter().filter(|j| j.status == Status::Done).count();
                 ui.label(format!("{pending} pending · {complete}/{} done", self.state.jobs.len()));
-                if ui.add_enabled(!self.running && pending > 0 && self.active.is_none(), egui::Button::new("Start queue").fill(Color32::from_rgb(31, 92, 75))).clicked() {
+                let needs_review = self.state.jobs.iter().any(|j| j.status == Status::Paused || j.status == Status::Review);
+                if ui.add_enabled(!self.running && pending > 0 && self.active.is_none() && !needs_review, egui::Button::new("Start queue").fill(Color32::from_rgb(31, 92, 75))).clicked() {
                     self.running = self.persist();
                     if self.running { self.notice = "Queue started".into(); }
                 }
-                if ui.add_enabled(self.running, egui::Button::new("Pause after current")).clicked() {
+                if ui.add_enabled(self.running, egui::Button::new("Pause after job")).clicked() {
                     self.running = false;
-                    self.notice = "Queue paused after active operation".into();
+                    self.notice = "Queue will pause when the active job finishes.".into();
                 }
+                if ui.add_enabled(self.transfer_active() && !self.stopping_transfer, egui::Button::new("Pause transfer now")).on_hover_text("Stop the current transfer; retain the job and confirmed files/parts.").clicked() {
+                    self.running = false;
+                    self.stopping_transfer = true;
+                    if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
+                    self.notice = "Stopping current transfer… local music preparation may finish first; accepted sends remain on Telegram.".into();
+                }
+                if self.stopping_transfer { ui.spinner(); }
                 if ui.button("Clear completed").clicked() {
+                    let done = self.state.jobs.iter().filter(|j| j.status == Status::Done).map(|j| j.id).collect::<Vec<_>>();
                     self.state.jobs.retain(|j| j.status != Status::Done);
-                    self.persist();
+                    if self.persist() { for id in done { let _ = upload::cleanup(id); } }
                 }
             });
             if self.active_job.is_some() && !self.progress.files.is_empty() {
@@ -799,15 +896,16 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             let color = match job.status {
                                 Status::Done => ACCENT, Status::Running => Color32::LIGHT_BLUE,
+                                Status::Paused => Color32::YELLOW,
                                 Status::Failed | Status::Review => Color32::LIGHT_RED, _ => Color32::GRAY,
                             };
                             ui.label(RichText::new(job.status.name()).color(color).small().strong());
                             ui.label(RichText::new(format!("#{} {}", job.id, job.action.label())).size(13.0)).on_hover_text(format!("Session: {}\n{}", job.settings.namespace, job.detail));
                             if job.status != Status::Running {
-                                if ui.small_button("Remove").clicked() { remove = Some(job.id); }
+                                if ui.small_button(if job.status == Status::Paused { "Cancel" } else { "Remove" }).clicked() { remove = Some(job.id); }
                             }
-                            if job.status == Status::Failed || job.status == Status::Review {
-                                if ui.small_button("Retry…").clicked() { retry = Some(job.id); }
+                            if matches!(job.status, Status::Failed | Status::Review | Status::Paused) {
+                                if ui.small_button(if job.status == Status::Paused { "Resume…" } else { "Retry…" }).clicked() { retry = Some(job.id); }
                             }
                         });
                         if !job.detail.is_empty() {
@@ -848,17 +946,31 @@ impl App {
                     }
                 });
                 if let Some(id) = remove {
-                    self.state.jobs.retain(|j| j.id != id || j.status == Status::Running);
-                    self.persist();
+                    let uncertain = self.state.jobs.iter().find(|j| j.id == id).is_some_and(|j| matches!(j.status, Status::Paused | Status::Review));
+                    let remove = !uncertain || rfd::MessageDialog::new().set_title("Cancel retained transfer?")
+                        .set_description("Remove this job and its local checkpoint? Files already accepted by Telegram will remain there.")
+                        .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
+                    if remove {
+                        self.state.jobs.retain(|j| j.id != id || j.status == Status::Running);
+                        if self.persist() { if let Err(e) = upload::cleanup(id) { self.append_log(&format!("Checkpoint cleanup: {e}\n")); } }
+                    }
                 }
                 if let Some(id) = retry {
-                    let yes = rfd::MessageDialog::new().set_title("Retry operation?")
-                        .set_description("For interrupted transfers, check the destination first. Retrying an upload may duplicate files or binary parts already sent. Use Remove and queue only the missing files when necessary.")
-                        .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
-                    if yes {
-                        if let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) { job.status = Status::Pending; job.detail.clear(); }
-                        self.running = false;
-                        self.persist();
+                    if let Some(job) = self.state.jobs.iter().find(|j| j.id == id) {
+                        let help = if job.action.is_checkpointed_upload() {
+                            "Confirmed files and binary parts will be skipped when a checkpoint is available. If Telegram accepted a send immediately before interruption, but no acknowledgement was saved, it may still be present. Check the destination before resuming; remove and queue only the missing files when necessary. Resume the remaining items?"
+                        } else if job.action.is_transfer() {
+                            "This operation uses the underlying TDL/ForumClone state, not the per-part upload checkpoint. Review the destination/local files first. Retrying may repeat unconfirmed work. Resume?"
+                        } else { "Retry this local operation?" };
+                        let yes = rfd::MessageDialog::new().set_title("Resume / retry operation?")
+                            .set_description(help).set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
+                        if yes {
+                            if let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) { job.status = Status::Pending; job.detail.clear(); }
+                            self.running = false;
+                            if self.persist() && self.active.is_none() && !self.state.jobs.iter().any(|j| matches!(j.status, Status::Paused | Status::Review)) {
+                                self.running = true;
+                            }
+                        }
                     }
                 }
                 let ui = &mut columns[1];
@@ -902,6 +1014,7 @@ impl App {
                             if ui.button(value).clicked() { draft.namespace = value.into(); ui.close_menu(); }
                         }
                     }); ui.end_row();
+                    ui.label("Read namespace (optional)"); ui.text_edit_singleline(&mut draft.browse_namespace); ui.label("Same account, separate login"); ui.end_row();
                     ui.label("NTP host"); ui.text_edit_singleline(&mut draft.ntp); ui.label("Empty: system clock"); ui.end_row();
                 });
                 ui.separator();
@@ -910,6 +1023,7 @@ impl App {
                     ui.label("Read timeout (s)"); ui.add(egui::DragValue::new(&mut draft.query_secs).range(15..=1800));
                 });
                 ui.checkbox(&mut draft.tdl_debug, "Enable verbose TDL debug logging");
+                ui.label(RichText::new("Leave read namespace empty to reuse your login: queries wait for the next transfer batch. For live browsing during a long upload, independently log in to the SAME Telegram account in a separate namespace, then enter its name here. No session data is copied.").small());
                 ui.separator();
                 ui.label("Transfer settings");
                 ui.checkbox(&mut draft.recursive, "Include subdirectories in folder uploads");
@@ -944,12 +1058,12 @@ impl App {
                     });
                 });
                 ui.label(RichText::new("Changes apply to new jobs only. Existing jobs retain their session, destination and options. Switching TDL sessions resets the Telegram browser.").small());
-                if ui.add_enabled(self.active.is_none(), egui::Button::new("Save settings")).clicked() { apply = true; }
+                if ui.add_enabled(!self.busy(), egui::Button::new("Save settings")).clicked() { apply = true; }
                 });
             });
         if apply {
             self.draft.normalize();
-            let reset = self.state.settings.namespace != self.draft.namespace || self.state.settings.tdl != self.draft.tdl;
+            let reset = self.state.settings.namespace != self.draft.namespace || self.state.settings.browse_namespace != self.draft.browse_namespace || self.state.settings.tdl != self.draft.tdl;
             self.state.settings = self.draft.clone();
             if reset {
                 self.chats.clear();
@@ -967,7 +1081,7 @@ impl eframe::App for App {
         self.handle_events(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.running = false;
-            if self.active.is_some() {
+            if self.busy() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice = "Wait for the current operation to complete before exiting. Queue paused.".into();
             } else {
