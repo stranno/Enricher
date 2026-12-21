@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.4
+
+- Enforce Enricher's dark palette preference from initialization, ignoring Windows light/dark appearance changes. Restore the selected Classic or Modern palette on the first frame.
+- Add regression coverage for both palettes and switching between them with a light system theme.
+
 ## 0.1.3
 
 - Add an original navy/mint/amber Classic theme with the embedded, attributed PxPlus IBM VGA8 font, and retain the previous dark color theme.

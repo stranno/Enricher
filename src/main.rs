@@ -227,6 +227,10 @@ fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded
 }
 
 fn apply_theme(ctx: &egui::Context, classic: bool) {
+    // Both Enricher palettes are dark. egui's system preference can otherwise
+    // switch to its untouched light style when Windows reports its theme
+    // on the first frame (or when the OS appearance changes later).
+    ctx.set_theme(egui::Theme::Dark);
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("VGA".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PxPlus_IBM_VGA8.ttf"))));
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
@@ -256,11 +260,11 @@ fn apply_theme(ctx: &egui::Context, classic: bool) {
         v.extreme_bg_color = Color32::from_rgb(14, 18, 22);
         v.selection.bg_fill = Color32::from_rgb(37, 83, 75);
     }
-    ctx.set_visuals(v);
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(7.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
-    ctx.set_style(style);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        style.visuals = v;
+        style.spacing.item_spacing = egui::vec2(7.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    });
 }
 
 fn select_row<T: Ord + Clone>(selected: &mut BTreeSet<T>, anchor: &mut Option<T>, ordered: &[T], value: &T, modifiers: egui::Modifiers) {
@@ -1534,6 +1538,42 @@ fn main() -> eframe::Result<()> {
 #[cfg(test)]
 mod browser_tests {
     use super::*;
+
+    #[test]
+    fn both_palettes_ignore_windows_appearance_from_first_frame() {
+        for (classic, expected_fill) in [
+            (true, Color32::from_rgb(9, 20, 36)),
+            (false, Color32::from_rgb(20, 24, 29)),
+        ] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(egui::ThemePreference::System);
+            apply_theme(&ctx, classic);
+            for system_theme in [egui::Theme::Light, egui::Theme::Dark, egui::Theme::Light] {
+                let input = egui::RawInput { system_theme: Some(system_theme), ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    assert_eq!(ctx.theme(), egui::Theme::Dark);
+                    assert!(ctx.style().visuals.dark_mode);
+                    assert_eq!(ctx.style().visuals.panel_fill, expected_fill);
+                });
+            }
+            // Switching Classic/Modern after the first frame must also
+            // keep the same explicit dark theme preference.
+            apply_theme(&ctx, !classic);
+            let expected_after_switch = if classic {
+                Color32::from_rgb(20, 24, 29)
+            } else {
+                Color32::from_rgb(9, 20, 36)
+            };
+            let _ = ctx.run(egui::RawInput {
+                system_theme: Some(egui::Theme::Light),
+                ..Default::default()
+            }, |ctx| {
+                assert_eq!(ctx.theme(), egui::Theme::Dark);
+                assert_eq!(ctx.style().visuals.panel_fill, expected_after_switch);
+            });
+        }
+    }
+
     #[test]
     fn explorer_selection_ranges_and_toggle() {
         let mut selected = BTreeSet::new();
