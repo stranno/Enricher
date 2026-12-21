@@ -1,0 +1,13 @@
+PxPlus IBM VGA8 (TrueType)
+Part of the Ultimate Oldschool PC Font Pack by VileR (int10h.org).
+Copyright and attribution: VileR, The Ultimate Oldschool PC Font Pack.
+Original font collection: https://int10h.org/oldschool-pc-fonts/
+Source/license: https://int10h.org/oldschool-pc-fonts/readme/
+Redistribution license: Creative Commons Attribution-ShareAlike 4.0 International
+https://creativecommons.org/licenses/by-sa/4.0/
+Unmodified font file, obtained from the package mirror:
+https://github.com/pocketfood/Fontpkg-PxPlus_IBM_VGA8
+Git blob: 0368d2bbae0b02dfeeb66950db2f79109714756e
+Font SHA-256: 4498eff500552b092bf08fc31633fbe5fe92d690c89cd12847ecffee1dc79307
+The font is distributed under its own license; this notice does not change
+the license of Enricher's application code or the independent external tools.

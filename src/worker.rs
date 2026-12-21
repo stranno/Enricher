@@ -5,7 +5,7 @@ use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use std::thread;
 
@@ -20,6 +20,7 @@ pub enum Outcome {
     Files { tab: u64, target: Destination, export: Export },
     Job { id: u64, detail: String },
     Tools(String),
+    TopicCreated { id: u64, target: Destination, topic: i64 },
 }
 pub enum Event {
     Log(String),
@@ -106,7 +107,22 @@ pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &
     stop: &AtomicBool, ack: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
     let _permit = crate::session::acquire(&s.namespace, false, stop, || log(tx, ctx, "Waiting for Telegram query to finish…\n"))?;
     if stop.load(Ordering::Relaxed) { return Err("Transfer paused before sending".into()); }
-    streamed_inner(c, tx, ctx, Some(stop), ack)
+    let hosts = clock_hosts(s);
+    for (attempt, host) in hosts.iter().enumerate() {
+        let mut command = with_clock(c, host)?;
+        log(tx, ctx, format!("Transfer clock: {} (attempt {})\n", clock_label(host), attempt + 1));
+        match streamed_inner(&mut command, tx, ctx, Some(stop), ack) {
+            Err(e) if e.starts_with(CLOCK_INIT_ERROR) && attempt + 1 < hosts.len() => {
+                log(tx, ctx, "Clock setup failed before any confirmed transfer; switching clock source.\n");
+                retry_delay(stop, attempt)?;
+            }
+            result => {
+                if result.is_ok() { remember_clock(s, host); }
+                return result;
+            }
+        }
+    }
+    unreachable!()
 }
 
 fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context,
@@ -119,7 +135,9 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
         (child, Some(tree))
     } else { (c.spawn().map_err(|e| format!("Cannot start {program}: {e}"))?, None) };
     let (confirmed, confirmations) = mpsc::channel::<String>();
-    fn pump<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, confirmed: Sender<String>)
+    let clock_failed = Arc::new(AtomicBool::new(false));
+    let activity = Arc::new(AtomicBool::new(false));
+    fn pump<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, confirmed: Sender<String>, clock_failed: Arc<AtomicBool>, activity: Arc<AtomicBool>)
         -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let mut reader = std::io::BufReader::new(r);
@@ -131,10 +149,23 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
                     Ok(_) => {
                         let decoded = String::from_utf8_lossy(&bytes).replace('\r', "\n");
                         for line in decoded.lines() {
+                            if line.contains("build client: create network clock:") {
+                                clock_failed.store(true, Ordering::Relaxed);
+                            }
+                            if line.trim_start().starts_with("Uploading ") || line.trim_start().starts_with("Forwarding ")
+                                || line.contains("Plan:") || line.trim_start().starts_with("Destination:") {
+                                activity.store(true, Ordering::Relaxed);
+                            }
+                            if parse_topic_confirmation(line).is_some() {
+                                activity.store(true, Ordering::Relaxed);
+                                let _ = confirmed.send(format!("\u{1}{}", line.trim()));
+                            }
                             if let Some((name, current, total)) = parse_progress(line) {
+                                activity.store(true, Ordering::Relaxed);
                                 let _ = tx.send(Event::Progress { name, current, total });
                             }
                             if let Some(name) = parse_confirmation(line) {
+                                activity.store(true, Ordering::Relaxed);
                                 let _ = tx.send(Event::Confirmed { name: name.clone() });
                                 let _ = confirmed.send(name);
                             }
@@ -145,8 +176,8 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
             }
         })
     }
-    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone(), confirmed.clone());
-    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone(), confirmed.clone());
+    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone());
+    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone());
     drop(confirmed);
     let mut ack_error = None;
     let mut interrupted = false;
@@ -185,7 +216,10 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
     if let Some(e) = ack_error { return Err(format!("Cannot save transfer checkpoint: {e}. Inspect destination before retrying.")); }
     let status = status?;
     if interrupted { return Err("Transfer paused; any unconfirmed in-flight send must be checked before resuming.".into()); }
-    if status.success() { Ok(()) } else { Err(format!("{program} exited with {status}. See the activity log.")) }
+    if status.success() { Ok(()) }
+    else if clock_failed.load(Ordering::Relaxed) && !activity.load(Ordering::Relaxed) {
+        Err(format!("{CLOCK_INIT_ERROR} {program} exited with {status}."))
+    } else { Err(format!("{program} exited with {status}. See the activity log.")) }
 }
 
 pub(crate) fn probe(s: &Settings, file: &Path) -> Result<serde_json::Value, String> {
@@ -281,6 +315,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
             let mut export: Export = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
                 .map_err(|e| format!("TDL export JSON: {e}"))?;
             export.messages.retain(|m| !m.file.is_empty() && m.id > 0);
+            if export.id != target.chat { return Err("Export chat ID does not match the selected chat".into()); }
             Ok(Outcome::Files { tab, target, export })
         }
         Work::Tools(s) => {
@@ -310,6 +345,10 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
         }
         Work::Job(j) => {
             let s = &j.settings;
+            if !matches!(&j.action, Action::CreateTopic { .. }) &&
+                j.action.destination().is_some_and(|d| d.pending_title.is_some()) {
+                return Err("Destination topic has not been confirmed. Create it before sending anything.".into());
+            }
             let detail = match &j.action {
                 Action::Upload { .. } | Action::MusicUpload { .. } | Action::FolderUpload { .. } => {
                     crate::upload::run(&j, tx, ctx, cancel)?
@@ -353,6 +392,47 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                     format!("Report: {}", path.display())
                 }
                 Action::Convert { file, folder } => convert(s, file, folder, tx, ctx)?,
+                Action::CreateTopic { to } => {
+                    let title = to.pending_title.as_deref().ok_or("Missing pending topic title")?;
+                    let mut c = tdl(s)?;
+                    c.args(["forumclone", "create", "-c"]).arg(to.chat.to_string()).args(["--title", title, "--apply"]);
+                    let mut confirmed = None;
+                    transfer(s, &mut c, tx, ctx, cancel, &mut |line| {
+                        if let Some((id, name)) = line.strip_prefix('\u{1}').and_then(parse_topic_confirmation) {
+                            if name == title { confirmed = Some(id); }
+                        }
+                        Ok(())
+                    })?;
+                    let topic = confirmed.ok_or("ForumClone did not confirm the topic ID. Inspect destination before retrying.")?;
+                    return Ok(Outcome::TopicCreated { id: j.id, target: to.clone(), topic });
+                }
+                Action::CopyRemote { export, from, to } => {
+                    if export.messages.is_empty() || (from.chat == to.chat && from.topic == to.topic) {
+                        return Err("Invalid remote copy source or destination".into());
+                    }
+                    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+                    let path = dir.path().join("selection.json");
+                    fs::write(&path, serde_json::to_vec(export).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+                    let dest = if let Some(topic) = to.topic {
+                        format!(r#"{{"Peer": "{}", "Thread": {}}}"#, to.chat, topic)
+                    } else { to.chat.to_string() };
+                    let mut c = tdl(s)?;
+                    c.args(["forward", "--from"]).arg(path).args(["--to", &dest, "--mode", "clone", "--single", "--continue"]);
+                    transfer_args(&mut c, s);
+                    transfer(s, &mut c, tx, ctx, cancel, &mut |_| Ok(()))?;
+                    format!("Copied {} selected messages", export.messages.len())
+                }
+                Action::CopyLocal { files, folder } => {
+                    for source in files {
+                        if !source.is_file() { return Err("Local copy supports files only".into()); }
+                        let target = folder.join(source.file_name().ok_or("File has no name")?);
+                        let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
+                        let mut staged = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+                        std::io::copy(&mut input, &mut staged).map_err(|e| e.to_string())?;
+                        staged.persist_noclobber(&target).map_err(|e| format!("Cannot copy to {}: {}", target.display(), e.error))?;
+                    }
+                    format!("Copied {} local files", files.len())
+                }
                 Action::Forward { from, to } => {
                     let topic = to.topic.ok_or("Choose a destination topic")?;
                     if from.chat == to.chat && from.topic == to.topic { return Err("Source equals destination".into()); }
@@ -427,6 +507,75 @@ fn parse_confirmation(line: &str) -> Option<String> {
     serde_json::from_str::<String>(quoted).ok()
 }
 
+const CLOCK_INIT_ERROR: &str = "TDL clock initialization failed before transfer.";
+fn parse_topic_confirmation(line: &str) -> Option<(i64, String)> {
+    let line = line.trim();
+    let rest = line.strip_prefix("Created topic ").or_else(|| line.strip_prefix("Existing topic "))?;
+    let (id, title) = rest.split_once(' ')?;
+    let id: i64 = id.parse().ok()?;
+    if id <= 0 { return None; }
+    Some((id, serde_json::from_str(title).ok()?))
+}
+fn clock_label(host: &str) -> &str { if host.is_empty() { "system clock" } else { host } }
+type ClockKey = (String, String);
+type ClockHistory = std::collections::HashMap<ClockKey, (String, Instant)>;
+static CLOCK_HISTORY: OnceLock<Mutex<ClockHistory>> = OnceLock::new();
+fn remember_clock(s: &Settings, host: &str) {
+    if !s.clock_fallback { return; }
+    if let Ok(mut map) = CLOCK_HISTORY.get_or_init(|| Mutex::new(ClockHistory::new())).lock() {
+        map.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(600));
+        let key = (s.namespace.clone(), s.ntp.clone());
+        // Do not renew a fallback's cooldown on every batch indefinitely.
+        if host.eq_ignore_ascii_case(&s.ntp) { map.remove(&key); }
+        else { map.entry(key).or_insert_with(|| (host.to_owned(), Instant::now())); }
+    }
+}
+fn clock_hosts(s: &Settings) -> Vec<String> {
+    let mut hosts = vec![s.ntp.clone()];
+    if s.clock_fallback {
+        // If a remote clock fails, prefer the OS clock; reads with a bad OS clock
+        // can also try alternative NTP hosts.
+        for host in ["", "time.cloudflare.com", "pool.ntp.org"] {
+            if !hosts.iter().any(|h| h.eq_ignore_ascii_case(host)) { hosts.push(host.to_owned()); }
+        }
+        if let Ok(map) = CLOCK_HISTORY.get_or_init(|| Mutex::new(ClockHistory::new())).lock() {
+            if let Some((host, at)) = map.get(&(s.namespace.clone(), s.ntp.clone())) {
+                if at.elapsed() < Duration::from_secs(600) {
+                    if let Some(i) = hosts.iter().position(|h| h.eq_ignore_ascii_case(host)) {
+                        let host = hosts.remove(i); hosts.insert(0, host);
+                    }
+                }
+            }
+        }
+    }
+    hosts
+}
+fn with_clock(c: &Command, host: &str) -> Result<Command, String> {
+    let mut result = exe(&c.get_program().to_string_lossy())?;
+    if !host.is_empty() { result.args(["--ntp", host]); }
+    let args: Vec<_> = c.get_args().collect();
+    // tdl() always emits -n SESSION --reconnect-timeout DURATION first.
+    // Replace only the optional global clock flag, never a user title or path.
+    for (i, arg) in args.iter().enumerate() {
+        if args.get(4).is_some_and(|a| a.to_string_lossy() == "--ntp") && (i == 4 || i == 5) { continue; }
+        result.arg(arg);
+    }
+    Ok(result)
+}
+fn retry_delay(stop: &AtomicBool, attempt: usize) -> Result<(), String> {
+    for _ in 0..(10 * (attempt + 1)) {
+        if stop.load(Ordering::Relaxed) { return Err("Operation cancelled during reconnect delay".into()); }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
+}
+fn retryable_read(error: &str) -> bool {
+    if ["AUTH_KEY_UNREGISTERED", "AUTH_KEY_INVALID", "SESSION_REVOKED", "SESSION_EXPIRED", "FLOOD_WAIT", "USER_DEACTIVATED"].iter().any(|s| error.contains(*s)) {
+        return false;
+    }
+    ["build client: create network clock:", "retry limit reached", "initConnection", "i/o timeout",
+        "connection reset", "connection refused", "temporarily unavailable"].iter().any(|s| error.contains(*s))
+}
 fn connection_error(error: &str) -> String {
     if error.contains("retry limit reached") || error.contains("initConnection") {
         format!("Telegram MTProto connection failed. Check Windows date/time, NTP, connectivity and namespace.\n{error}")
@@ -439,8 +588,29 @@ fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::
     cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String>
 {
     let _permit = crate::session::acquire(&s.namespace, true, cancel, || log(tx, ctx, "Query queued: waiting for current TDL batch (same session)…\n"))?;
-    log(tx, ctx, format!("Reading Telegram · session {} · NTP {} · timeout {}s\n",
-        s.namespace, if s.ntp.is_empty() { "system clock" } else { &s.ntp }, s.query_secs));
+    let hosts = clock_hosts(s);
+    for (attempt, host) in hosts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) { return Err("Read-only query cancelled".into()); }
+        let mut command = with_clock(c, host)?;
+        log(tx, ctx, format!("Reading Telegram · session {} · NTP {} · timeout {}s · attempt {}\n",
+            s.namespace, clock_label(host), s.query_secs, attempt + 1));
+        match query_once(&mut command, s, tx, ctx, cancel, capture_json) {
+            Err(e) if retryable_read(&e) && attempt + 1 < hosts.len() => {
+                log(tx, ctx, format!("Read failed; retrying safely with another clock source: {}\n", e.lines().next().unwrap_or(&e)));
+                retry_delay(cancel, attempt)?;
+            }
+            result => {
+                if result.is_ok() { remember_clock(s, host); }
+                return result;
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn query_once(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
+    cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String> {
+
     let mut child = c.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
         .map_err(|e| format!("Cannot start TDL: {e}"))?;
     let stdout = child.stdout.take().ok_or("Missing TDL stdout")?;
@@ -517,6 +687,20 @@ pub(crate) fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clock_fallback_preserves_arguments_and_topic_ack() {
+        let s = Settings { ntp: "pool.ntp.org".into(), ..Settings::default() };
+        let mut c = tdl(&s).unwrap();
+        c.args(["forumclone", "create", "-c", "123", "--title", "--ntp", "--apply"]);
+        let next = with_clock(&c, "").unwrap();
+        let args: Vec<_> = next.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(&args[4..], &["forumclone", "create", "-c", "123", "--title", "--ntp", "--apply"]);
+        assert_eq!(parse_topic_confirmation(r#"Created topic 42 "Música""#), Some((42, "Música".into())));
+        assert_eq!(parse_topic_confirmation(r#"Existing topic 1 "General""#), Some((1, "General".into())));
+        assert!(parse_topic_confirmation(r#"Created topic -1 "bad""#).is_none());
+        assert_eq!(clock_hosts(&s)[1], "");
+        assert!(!retryable_read("AUTH_KEY_UNREGISTERED"));
+    }
     #[test]
     fn forumclone_progress_parser_matches_real_output() {
         assert_eq!(parse_progress("  100_6389.JPG: 86.1% (524288/609232 bytes)"), Some(("100_6389.JPG".into(), 524288, 609232)));

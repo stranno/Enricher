@@ -20,6 +20,7 @@ pub struct Settings {
     pub use_forumclone: bool,
     pub recent_limit: u32,
     pub ntp: String,
+    pub clock_fallback: bool,
     pub reconnect_secs: u32,
     pub query_secs: u32,
     pub tdl_debug: bool,
@@ -39,7 +40,7 @@ impl Default for Settings {
             ffmpeg: "ffmpeg.exe".into(), ffprobe: "ffprobe.exe".into(),
             flame: "flame.exe".into(), threads: 4, parallel: 1,
             split_size: 4, bitrate: 128, use_forumclone: true, recent_limit: 200,
-            ntp: "pool.ntp.org".into(), reconnect_secs: 60, query_secs: 180, tdl_debug: false,
+            ntp: String::new(), clock_fallback: true, reconnect_secs: 60, query_secs: 180, tdl_debug: false,
             auto_music: true, online_tags: true, online_art: true, online_lyrics: true,
             replay_gain: true, recursive: true, auto_browse: true,
         }
@@ -94,6 +95,8 @@ pub struct Destination {
     pub chat: i64,
     pub topic: Option<i64>,
     pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_title: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoteFile {
@@ -120,13 +123,32 @@ pub enum Action {
     Probe { file: PathBuf },
     Convert { file: PathBuf, folder: PathBuf },
     Forward { from: Destination, to: Destination },
+    CopyRemote { export: Export, from: Destination, to: Destination },
+    CreateTopic { to: Destination },
+    CopyLocal { files: Vec<PathBuf>, folder: PathBuf },
 }
 impl Action {
     pub fn is_transfer(&self) -> bool {
-        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. })
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. } | Self::CopyRemote { .. } | Self::CreateTopic { .. })
     }
     pub fn is_checkpointed_upload(&self) -> bool {
         matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. })
+    }
+    pub fn destination_mut(&mut self) -> Option<&mut Destination> {
+        match self {
+            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::FolderUpload { to, .. }
+            | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
+            | Self::CreateTopic { to } => Some(to),
+            _ => None,
+        }
+    }
+    pub fn destination(&self) -> Option<&Destination> {
+        match self {
+            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::FolderUpload { to, .. }
+            | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
+            | Self::CreateTopic { to } => Some(to),
+            _ => None,
+        }
     }
     pub fn label(&self) -> String {
         match self {
@@ -139,6 +161,9 @@ impl Action {
             Self::Probe { file } => format!("Inspect {}", filename(file)),
             Self::Convert { file, .. } => format!("FLAME · {}", filename(file)),
             Self::Forward { from, to } => format!("Copy media · {} → {}", from.label, to.label),
+            Self::CopyRemote { export, from, to } => format!("Copy {} messages · {} → {}", export.messages.len(), from.label, to.label),
+            Self::CreateTopic { to } => format!("Create topic · {}", to.label),
+            Self::CopyLocal { files, folder } => format!("Copy {} local files → {}", files.len(), folder.display()),
         }
     }
 }
@@ -170,6 +195,9 @@ pub struct RemoteLocation {
     pub expanded: Vec<i64>,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BrowserTab { Local(usize), Telegram(usize) }
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
@@ -179,12 +207,15 @@ pub struct State {
     pub local_paths: Vec<PathBuf>,
     pub local_expanded: Vec<Vec<PathBuf>>,
     pub remote_locations: Vec<RemoteLocation>,
+    pub panes: [Vec<BrowserTab>; 2],
+    pub pane_active: [usize; 2],
+    pub classic: bool,
 }
 impl Default for State {
     fn default() -> Self {
         Self { settings: Settings::default(), jobs: vec![], next_id: 1,
             local_paths: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))],
-            local_expanded: vec![], remote_locations: vec![] }
+            local_expanded: vec![], remote_locations: vec![], panes: [vec![], vec![]], pane_active: [0, 0], classic: true }
     }
 }
 
@@ -298,5 +329,23 @@ mod tests {
         assert_eq!(ex.messages[0].file, "Música.flac");
         assert_eq!(ex.messages[0].other["type"], "document");
         assert_eq!(serde_json::to_value(ex).unwrap()["messages"][0]["id"], 40);
+    }
+}
+
+#[cfg(test)]
+mod classic_migration_tests {
+    use super::*;
+    #[test]
+    fn old_checkpoint_and_state_defaults() {
+        let settings = Settings { ntp: "pool.ntp.org".into(), ..Settings::default() };
+        let action = Action::Upload { files: vec![PathBuf::from("music.flac")],
+            to: Destination { chat: 12, topic: Some(3), label: "Music".into(), pending_title: None } };
+        let mut old = serde_json::to_value((&action, &settings)).unwrap();
+        old[1].as_object_mut().unwrap().remove("clock_fallback");
+        let decoded: (Action, Settings) = serde_json::from_value(old).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), serde_json::to_value((&action, &settings)).unwrap());
+        let state: State = serde_json::from_str("{}").unwrap();
+        assert!(state.classic);
+        assert!(state.settings.ntp.is_empty());
     }
 }

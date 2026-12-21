@@ -32,6 +32,7 @@ struct LocalTab {
     filter: String,
     entries: Vec<Entry>,
     selected: BTreeSet<PathBuf>,
+    anchor: Option<PathBuf>,
     error: Option<String>,
     expanded: BTreeSet<PathBuf>,
     tree_cache: HashMap<PathBuf, Vec<PathBuf>>,
@@ -40,7 +41,7 @@ struct LocalTab {
 impl LocalTab {
     fn new(folder: PathBuf) -> Self {
         let mut tab = Self { address: folder.to_string_lossy().into_owned(), folder,
-            filter: String::new(), entries: vec![], selected: BTreeSet::new(), error: None,
+            filter: String::new(), entries: vec![], selected: BTreeSet::new(), anchor: None, error: None,
             expanded: BTreeSet::new(), tree_cache: HashMap::new(), roots: local_roots() };
         tab.expand_ancestors();
         tab.refresh();
@@ -85,6 +86,7 @@ impl LocalTab {
         self.address = self.folder.to_string_lossy().into_owned();
         self.filter.clear();
         self.selected.clear();
+        self.anchor = None;
         self.refresh();
     }
     fn refresh(&mut self) {
@@ -107,6 +109,21 @@ impl LocalTab {
             Err(e) => { self.error = Some(e.to_string()); self.entries.clear(); self.selected.clear(); }
         }
     }
+}
+
+#[cfg(windows)]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" { fn MoveFileW(existing: *const u16, new: *const u16) -> i32; }
+    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
+    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
+    if unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) } != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+#[cfg(not(windows))]
+fn rename_no_replace(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if to.symlink_metadata().is_ok() { return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Destination exists")); }
+    fs::rename(from, to)
 }
 
 fn local_roots() -> Vec<PathBuf> {
@@ -143,6 +160,7 @@ struct RemoteTab {
     destination: Option<Destination>,
     export: Option<Export>,
     selected: BTreeSet<i64>,
+    anchor: Option<i64>,
     filter: String,
     tree_filter: String,
     expanded: BTreeSet<i64>,
@@ -152,7 +170,7 @@ struct RemoteTab {
 impl RemoteTab {
     fn new(id: u64, location: RemoteLocation) -> Self {
         Self { id, chat: location.chat, destination: location.destination, export: None,
-            selected: BTreeSet::new(), filter: String::new(), tree_filter: String::new(),
+            selected: BTreeSet::new(), anchor: None, filter: String::new(), tree_filter: String::new(),
             expanded: location.expanded.into_iter().collect(), cache: HashMap::new(), auto_pending: true }
     }
     fn location(&self) -> RemoteLocation {
@@ -164,15 +182,16 @@ impl RemoteTab {
     fn choose(&mut self, destination: Destination) {
         self.chat = Some(destination.chat);
         self.expanded.insert(destination.chat);
-        self.export = self.cache.get(&(destination.chat, destination.topic)).cloned();
-        self.auto_pending = self.export.is_none();
+        self.export = if destination.pending_title.is_none() { self.cache.get(&(destination.chat, destination.topic)).cloned() } else { None };
+        self.auto_pending = destination.pending_title.is_none() && self.export.is_none();
         self.destination = Some(destination);
         self.selected.clear();
+        self.anchor = None;
         self.filter.clear();
     }
 }
 
-fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded: bool, selected: bool, name: &str, id: &str, icon: &str) -> (bool, bool) {
+fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded: bool, selected: bool, name: &str, id: &str, icon: &str) -> (bool, bool, bool) {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), egui::Sense::click());
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let visuals = ui.visuals();
@@ -191,19 +210,105 @@ fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded
     }
     let icon_pos = egui::pos2(start + 23.0, rect.center().y);
     painter.text(icon_pos, egui::Align2::LEFT_CENTER, icon, egui::FontId::proportional(14.0), ACCENT);
-    let color = if selected { visuals.selection.stroke.color } else { visuals.text_color() };
-    let id_galley = painter.layout_no_wrap(id.to_owned(), egui::FontId::monospace(11.0), Color32::GRAY);
+    let color = if selected { visuals.selection.stroke.color } else if icon == "□" || icon == "▣" { Color32::from_rgb(240, 212, 131) } else { visuals.text_color() };
+    let id_color = Color32::from_rgb(240, 212, 131);
+    let id_galley = painter.layout_no_wrap(id.to_owned(), egui::FontId::monospace(11.0), id_color);
     let id_x = rect.right() - id_galley.size().x - 6.0;
     if id_x > icon_pos.x + 60.0 {
-        painter.galley(egui::pos2(id_x, rect.center().y - id_galley.size().y * 0.5), id_galley, Color32::GRAY);
+        painter.galley(egui::pos2(id_x, rect.center().y - id_galley.size().y * 0.5), id_galley, id_color);
     }
     let label_rect = egui::Rect::from_min_max(egui::pos2(icon_pos.x + 22.0, rect.top()), egui::pos2((id_x - 7.0).max(icon_pos.x + 22.0), rect.bottom()));
     painter.with_clip_rect(label_rect.intersect(rect)).text(label_rect.left_center(), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(14.0), color);
     let clicked = response.clicked();
     let toggle = clicked && expandable && response.interact_pointer_pos().is_some_and(|p| arrow.contains(p));
+    let over = ui.input(|i| i.pointer.interact_pos().is_some_and(|p| rect.intersect(ui.clip_rect()).contains(p)));
     response.on_hover_text(format!("{name} · {id}"));
-    (clicked && !toggle, toggle)
+    (clicked && !toggle, toggle, over)
 }
+
+fn apply_theme(ctx: &egui::Context, classic: bool) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("VGA".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/PxPlus_IBM_VGA8.ttf"))));
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().insert(0, "VGA".into());
+    }
+    ctx.set_fonts(fonts);
+    let mut v = egui::Visuals::dark();
+    if classic {
+        let c = Color32::from_rgb;
+        v.panel_fill = c(9, 20, 36);
+        v.window_fill = c(16, 34, 57);
+        v.extreme_bg_color = c(11, 25, 43);
+        v.faint_bg_color = c(16, 34, 57);
+        v.override_text_color = Some(c(199, 233, 237));
+        v.selection.bg_fill = c(50, 107, 121);
+        v.selection.stroke.color = c(230, 255, 249);
+        v.widgets.inactive.bg_fill = c(27, 61, 81);
+        v.widgets.inactive.weak_bg_fill = c(27, 61, 81);
+        v.widgets.hovered.bg_fill = c(35, 79, 95);
+        v.widgets.hovered.weak_bg_fill = c(35, 79, 95);
+        v.widgets.active.bg_fill = c(50, 107, 121);
+        v.widgets.active.weak_bg_fill = c(50, 107, 121);
+        v.widgets.noninteractive.bg_stroke.color = c(40, 70, 90);
+    } else {
+        v.panel_fill = Color32::from_rgb(20, 24, 29);
+        v.window_fill = Color32::from_rgb(24, 29, 34);
+        v.extreme_bg_color = Color32::from_rgb(14, 18, 22);
+        v.selection.bg_fill = Color32::from_rgb(37, 83, 75);
+    }
+    ctx.set_visuals(v);
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(7.0, 4.0);
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    ctx.set_style(style);
+}
+
+fn select_row<T: Ord + Clone>(selected: &mut BTreeSet<T>, anchor: &mut Option<T>, ordered: &[T], value: &T, modifiers: egui::Modifiers) {
+    if modifiers.shift {
+        let a = anchor.as_ref().and_then(|a| ordered.iter().position(|v| v == a));
+        let b = ordered.iter().position(|v| v == value);
+        if let (Some(a), Some(b)) = (a, b) {
+            if !modifiers.ctrl && !modifiers.command { selected.clear(); }
+            selected.extend(ordered[a.min(b)..=a.max(b)].iter().cloned());
+            return;
+        }
+    }
+    if modifiers.ctrl || modifiers.command {
+        if !selected.remove(value) { selected.insert(value.clone()); }
+    } else {
+        selected.clear(); selected.insert(value.clone());
+    }
+    *anchor = Some(value.clone());
+}
+fn tree_resize(ui: &mut egui::Ui, fraction: &mut f32, height: f32) {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::drag());
+    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
+    if r.dragged() { *fraction = (*fraction + r.drag_delta().y / height.max(100.0)).clamp(0.15, 0.65); }
+    r.on_hover_cursor(egui::CursorIcon::ResizeVertical);
+}
+fn file_row(ui: &mut egui::Ui, name: &str, detail: &str, dir: bool, selected: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 25.0), egui::Sense::click_and_drag());
+    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let v = ui.visuals();
+    if selected { p.rect_filled(rect, 3.0, v.selection.bg_fill); }
+    else if response.hovered() { p.rect_filled(rect, 3.0, v.widgets.hovered.bg_fill); }
+    let right = rect.right() - 7.0;
+    let color = if selected { v.selection.stroke.color } else if dir { Color32::from_rgb(240, 212, 131) } else { v.text_color() };
+    let detail_color = Color32::from_rgb(240, 212, 131);
+    let galley = p.layout_no_wrap(detail.to_owned(), egui::FontId::monospace(13.0), detail_color);
+    let x = right - galley.size().x;
+    p.galley(egui::pos2(x, rect.center().y - galley.size().y / 2.0), galley, detail_color);
+    let label = egui::Rect::from_min_max(egui::pos2(rect.left() + 8.0, rect.top()), egui::pos2((x - 9.0).max(rect.left() + 8.0), rect.bottom()));
+    p.with_clip_rect(label.intersect(rect)).text(label.left_center(), egui::Align2::LEFT_CENTER,
+        if dir { format!("[DIR] {name}") } else { name.to_owned() }, egui::FontId::proportional(14.0), color);
+    response.on_hover_text(name)
+}
+
+#[derive(Clone)]
+enum DropItems { Local(Vec<PathBuf>), Remote(Export, Destination) }
+#[derive(Clone)]
+enum PanelTarget { Local(PathBuf), Telegram(Destination), Forum(i64), None }
+struct DragItems { pane: usize, items: DropItems }
 
 struct TransferProgress {
     files: BTreeMap<String, (u64, u64, bool)>,
@@ -239,20 +344,19 @@ struct App {
     notice: String,
     settings_open: bool,
     draft: Settings,
+    focused: usize,
+    drag: Option<DragItems>,
+    create_topic: Option<(u64, i64, String)>,
+    tree_fraction: [f32; 2],
+    queue_visible: bool,
+    local_edit: Option<(PathBuf, Option<PathBuf>, String)>,
+    drop_target: Option<(usize, PanelTarget)>,
+
 }
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, store: Store, state: State) -> Self {
-        let mut visuals = egui::Visuals::dark();
-        visuals.panel_fill = Color32::from_rgb(20, 24, 29);
-        visuals.window_fill = Color32::from_rgb(24, 29, 34);
-        visuals.extreme_bg_color = Color32::from_rgb(14, 18, 22);
-        visuals.selection.bg_fill = Color32::from_rgb(37, 83, 75);
-        cc.egui_ctx.set_visuals(visuals);
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(9.0, 5.0);
-        cc.egui_ctx.set_style(style);
-        let local_tabs = state.local_paths.iter().cloned().enumerate().map(|(i, path)| {
+    fn new(cc: &eframe::CreationContext<'_>, store: Store, mut state: State) -> Self {
+        apply_theme(&cc.egui_ctx, state.classic);
+        let local_tabs: Vec<_> = state.local_paths.iter().cloned().enumerate().map(|(i, path)| {
             let mut tab = LocalTab::new(path);
             if let Some(expanded) = state.local_expanded.get(i) {
                 tab.expanded.extend(expanded.iter().cloned());
@@ -265,13 +369,26 @@ impl App {
             state.remote_locations.iter().cloned().enumerate().map(|(i, location)| RemoteTab::new(i as u64 + 1, location)).collect()
         };
         let next_tab = remote_tabs.len() as u64 + 1;
+        if state.panes[0].is_empty() && state.panes[1].is_empty() {
+            state.panes = [(0..local_tabs.len()).map(BrowserTab::Local).collect(),
+                (0..remote_tabs.len()).map(BrowserTab::Telegram).collect()];
+        }
+        let mut seen = Vec::new();
+        for (i, pane) in state.panes.iter_mut().enumerate() {
+            pane.retain(|t| {
+                let valid = match *t { BrowserTab::Local(n) => n < local_tabs.len(), BrowserTab::Telegram(n) => n < remote_tabs.len() };
+                if !valid || seen.contains(t) { return false; }
+                seen.push(*t); true
+            });
+            state.pane_active[i] = state.pane_active[i].min(pane.len().saturating_sub(1));
+        }
         let draft = state.settings.clone();
         let (tx, rx) = mpsc::channel();
         let (read_tx, read_rx) = mpsc::channel();
         Self { store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
             cancel: None, read_tx, read_rx, read_active: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
-            settings_open: false, draft }
+            settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
     }
 
     fn persist(&mut self) -> bool {
@@ -380,6 +497,7 @@ impl App {
                                 let Some(id) = tab.chat else { continue; };
                                 let Some(chat) = self.chats.iter().find(|c| c.id == id) else { tab.reset(); continue; };
                                 if let Some(target) = tab.destination.as_mut() {
+                                    if target.pending_title.is_some() { continue; }
                                     if let Some(topic) = target.topic {
                                         if let Some(t) = chat.topics.iter().find(|t| t.id == topic) {
                                             target.label = format!("{} / {}", chat.name(), t.title);
@@ -396,9 +514,9 @@ impl App {
                             if let Some(t) = self.remote_tabs.iter_mut().find(|t| t.id == tab) {
                                 if t.cache.len() >= 8 { t.cache.clear(); }
                                 t.cache.insert((target.chat, target.topic), export.clone());
-                                if t.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.topic == target.topic) {
+                                if t.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.topic == target.topic && d.pending_title.is_none()) {
                                     t.export = Some(export);
-                                    t.selected.clear();
+                                    t.selected.clear(); t.anchor = None;
                                     self.notice = format!("{n} media messages loaded.");
                                 }
                             }
@@ -406,6 +524,36 @@ impl App {
                         Ok(Outcome::Tools(report)) => {
                             self.notice = "Tool check finished; see activity.".into();
                             self.append_log(&report);
+                        }
+                        Ok(Outcome::TopicCreated { id, target, topic }) => {
+                            let title = target.pending_title.clone().unwrap_or_default();
+                            let session = self.state.jobs.iter().find(|j| j.id == id).map(|j| j.settings.namespace.clone());
+                            if session.as_ref() == Some(&self.state.settings.namespace) {
+                                if let Some(chat) = self.chats.iter_mut().find(|c| c.id == target.chat) {
+                                    if !chat.topics.iter().any(|t| t.id == topic) { chat.topics.push(Topic { id: topic, title: title.clone() }); }
+                                }
+                            }
+                            let mut resolved = target.clone();
+                            resolved.pending_title = None;
+                            resolved.topic = Some(topic);
+                            for job in &mut self.state.jobs {
+                                if Some(&job.settings.namespace) != session.as_ref() { continue; }
+                                if let Some(to) = job.action.destination_mut() {
+                                    if to.chat == target.chat && to.pending_title == target.pending_title && job.status != Status::Done {
+                                        *to = resolved.clone();
+                                    }
+                                }
+                                if job.id == id { job.status = Status::Done; job.detail = format!("Confirmed topic #{topic}"); }
+                            }
+                            if session.as_ref() == Some(&self.state.settings.namespace) {
+                                for tab in &mut self.remote_tabs {
+                                    if tab.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.pending_title == target.pending_title) {
+                                        tab.choose(resolved.clone());
+                                    }
+                                }
+                            }
+                            self.notice = format!("Topic confirmed: {} (#{topic})", target.label);
+                            self.persist();
                         }
                         Ok(Outcome::Job { id, detail }) => {
                             if let Some(job) = self.state.jobs.iter_mut().find(|j| j.id == id) {
@@ -449,6 +597,12 @@ impl App {
             return;
         }
         if let Some(idx) = self.state.jobs.iter().position(|j| j.status == Status::Pending) {
+            if !matches!(&self.state.jobs[idx].action, Action::CreateTopic { .. }) &&
+                self.state.jobs[idx].action.destination().is_some_and(|d| d.pending_title.is_some()) {
+                self.running = false;
+                self.notice = "This job needs a confirmed topic. Resolve its creation job first.".into();
+                return;
+            }
             self.state.jobs[idx].status = Status::Running;
             self.state.jobs[idx].detail.clear();
             if !self.persist() {
@@ -470,6 +624,11 @@ impl App {
                 ui.label(RichText::new("ENRICHER").size(23.0).strong().color(ACCENT));
                 ui.label(RichText::new(VERSION).small().color(Color32::GRAY));
                 ui.separator();
+                if ui.button(if self.state.classic { "Classic" } else { "Modern" }).on_hover_text("Switch color theme; keep VGA font").clicked() {
+                    self.state.classic = !self.state.classic;
+                    apply_theme(ctx, self.state.classic);
+                    self.persist();
+                }
                 if ui.add_enabled(self.read_active.is_none(), egui::Button::new("Connect / refresh chats")).clicked() {
                     let s = self.state.settings.clone();
                     self.start_work(ctx, Work::Chats(s), "Reading Telegram dialogs".into(), None);
@@ -481,6 +640,7 @@ impl App {
                 if ui.add_enabled(!self.busy(), egui::Button::new("Check tools")).clicked() {
                     self.start_work(ctx, Work::Tools(self.state.settings.clone()), "Checking tools".into(), None);
                 }
+                if ui.button("Queue [F9]").clicked() { self.queue_visible = !self.queue_visible; }
                 if self.read_active.is_some() && ui.button("Cancel query").clicked() {
                     if let Some(cancel) = &self.read_cancel { cancel.store(true, Ordering::Relaxed); }
                 }
@@ -505,31 +665,118 @@ impl App {
         });
     }
 
-    fn local_panel(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Local files");
-        ui.horizontal_wrapped(|ui| {
-            for (i, tab) in self.local_tabs.iter().enumerate() {
-                if ui.selectable_label(self.local_active == i, filename(&tab.folder)).on_hover_text(tab.folder.display().to_string()).clicked() {
-                    self.local_active = i;
+    fn panel_target(&self, pane: usize) -> PanelTarget {
+        match self.state.panes[pane].get(self.state.pane_active[pane]).copied() {
+            Some(BrowserTab::Local(i)) => PanelTarget::Local(self.local_tabs[i].folder.clone()),
+            Some(BrowserTab::Telegram(i)) => {
+                let tab = &self.remote_tabs[i];
+                if let Some(to) = &tab.destination { PanelTarget::Telegram(to.clone()) }
+                else if let Some(chat) = tab.chat { PanelTarget::Forum(chat) }
+                else { PanelTarget::None }
+            }
+            None => PanelTarget::None,
+        }
+    }
+    fn new_tab(&mut self, pane: usize, remote: bool) {
+        let tab = if remote {
+            let i = self.remote_tabs.len();
+            self.remote_tabs.push(RemoteTab::new(self.next_tab, RemoteLocation::default()));
+            self.next_tab += 1;
+            BrowserTab::Telegram(i)
+        } else {
+            let path = match self.panel_target(pane) {
+                PanelTarget::Local(path) => path,
+                _ => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            };
+            let i = self.local_tabs.len();
+            self.local_tabs.push(LocalTab::new(path));
+            BrowserTab::Local(i)
+        };
+        self.state.panes[pane].push(tab);
+        self.state.pane_active[pane] = self.state.panes[pane].len() - 1;
+        self.persist();
+    }
+    fn close_tab(&mut self, pane: usize, index: usize) {
+        let tab = self.state.panes[pane].remove(index);
+        match tab {
+            BrowserTab::Local(i) => {
+                self.local_tabs.remove(i);
+                for t in self.state.panes.iter_mut().flatten() {
+                    if let BrowserTab::Local(n) = t { if *n > i { *n -= 1; } }
                 }
             }
-            if ui.button("+").on_hover_text("New local tab").clicked() {
-                let folder = self.local_tabs[self.local_active].folder.clone();
-                self.local_tabs.push(LocalTab::new(folder));
-                self.local_active = self.local_tabs.len() - 1;
-                self.persist();
+            BrowserTab::Telegram(i) => {
+                let id = self.remote_tabs[i].id;
+                if self.create_topic.as_ref().is_some_and(|(t, _, _)| *t == id) { self.create_topic = None; }
+                self.remote_tabs.remove(i);
+                for t in self.state.panes.iter_mut().flatten() {
+                    if let BrowserTab::Telegram(n) = t { if *n > i { *n -= 1; } }
+                }
             }
-            if ui.add_enabled(self.local_tabs.len() > 1, egui::Button::new("Close tab")).clicked() {
-                self.local_tabs.remove(self.local_active);
-                self.local_active = self.local_active.min(self.local_tabs.len() - 1);
-                self.persist();
-            }
+        }
+        let active = self.state.pane_active[pane];
+        self.state.pane_active[pane] = if active > index { active - 1 } else { active.min(self.state.panes[pane].len().saturating_sub(1)) };
+        self.persist();
+    }
+    fn browser_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pane: usize) {
+        let mut activate = None;
+        let mut close = None;
+        let mut create = None;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 42.0).max(40.0);
+            egui::ScrollArea::horizontal().id_salt("tabs").max_width(width).auto_shrink([true, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (n, tab) in self.state.panes[pane].iter().enumerate() {
+                        let title = match *tab {
+                            BrowserTab::Local(i) => format!("[PC] {}", filename(&self.local_tabs[i].folder)),
+                            BrowserTab::Telegram(i) => format!("[TG] {}", self.remote_tabs[i].destination.as_ref().map(|d| d.label.as_str()).unwrap_or("Telegram")),
+                        };
+                        let active = self.state.pane_active[pane] == n;
+                        let fill = if active { ui.visuals().selection.bg_fill } else { ui.visuals().widgets.inactive.bg_fill };
+                        egui::Frame::new().fill(fill).corner_radius(egui::CornerRadius { nw: 5, ne: 5, sw: 0, se: 0 }).inner_margin(egui::Margin::same(5)).show(ui, |ui| {
+                            let short: String = title.chars().take(24).collect();
+                            if ui.add(egui::Button::new(short).frame(false)).on_hover_text(&title).clicked() { activate = Some(n); }
+                            if ui.small_button("×").on_hover_text("Close tab").clicked() { close = Some(n); }
+                        });
+                    }
+                });
+            });
+            ui.menu_button("+", |ui| {
+                if ui.button("Local files").clicked() { create = Some(false); ui.close_menu(); }
+                if ui.button("Telegram").clicked() { create = Some(true); ui.close_menu(); }
+            });
         });
-        let remote = &self.remote_tabs[self.remote_active];
-        let destination = remote.destination.clone();
-        let forum = remote.chat.and_then(|id| self.chats.iter().find(|c| c.id == id))
-            .filter(|chat| !chat.topics.is_empty())
-            .map(|chat| Destination { chat: chat.id, topic: None, label: chat.name() });
+        if let Some(n) = activate { self.state.pane_active[pane] = n; self.focused = pane; self.persist(); }
+        if let Some(n) = close { self.close_tab(pane, n); }
+        if let Some(remote) = create { self.new_tab(pane, remote); }
+        ui.separator();
+        let other = self.panel_target(1 - pane);
+        match self.state.panes[pane].get(self.state.pane_active[pane]).copied() {
+            Some(BrowserTab::Local(i)) => { self.local_active = i; self.local_panel(ui, pane, other); }
+            Some(BrowserTab::Telegram(i)) => { self.remote_active = i; self.remote_panel(ui, ctx, pane, other); }
+            None => { ui.label("Use + to open a local or Telegram tab."); }
+        }
+    }
+    fn actions_for(&self, items: DropItems, target: PanelTarget) -> Result<Vec<Action>, String> {
+        let settings = &self.state.settings;
+        match (items, target) {
+            (DropItems::Local(files), PanelTarget::Telegram(to)) => Ok(plan_upload(files, to, settings.auto_music, settings.recursive)),
+            (DropItems::Local(files), PanelTarget::Local(folder)) if files.iter().all(|f| f.is_file()) => Ok(vec![Action::CopyLocal { files, folder }]),
+            (DropItems::Remote(export, from), PanelTarget::Local(folder)) => Ok(vec![Action::Download { export, folder, from: from.label }]),
+            (DropItems::Remote(export, from), PanelTarget::Telegram(to)) if from.chat != to.chat || from.topic != to.topic || to.pending_title.is_some() =>
+                Ok(vec![Action::CopyRemote { export, from, to }]),
+            _ => Err("Select a destination folder, channel or topic in the other panel. Local-to-local copy currently supports files only.".into()),
+        }
+    }
+
+    fn local_panel(&mut self, ui: &mut egui::Ui, pane: usize, other: PanelTarget) {
+        let destination = if let PanelTarget::Telegram(d) = &other { Some(d.clone()) } else { None };
+        let forum = match &other {
+            PanelTarget::Forum(id) => self.chats.iter().find(|c| c.id == *id),
+            PanelTarget::Telegram(d) => self.chats.iter().find(|c| c.id == d.chat && !c.topics.is_empty()),
+            _ => None,
+        }.map(|chat| Destination { chat: chat.id, topic: None, label: chat.name(), pending_title: None });
+        let mut dropped = None;
         let settings = self.state.settings.clone();
         let mut dirty = false;
         let mut jobs = vec![];
@@ -543,6 +790,9 @@ impl App {
                     if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() { tab.navigate(folder); dirty = true; }
                 }
                 if ui.button("Refresh").clicked() { tab.tree_cache.clear(); tab.refresh(); }
+                if ui.button("New folder [F7]").clicked() || (self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F7))) {
+                    self.local_edit = Some((tab.folder.clone(), None, String::new()));
+                }
             });
             ui.horizontal(|ui| {
                 let response = ui.add_sized([(ui.available_width() - 52.0).max(100.0), 26.0], egui::TextEdit::singleline(&mut tab.address));
@@ -551,23 +801,27 @@ impl App {
                 }
             });
             // Tree and file list remain visible at the same time.
-            let tree_height = (ui.available_height() * 0.34).clamp(72.0, 220.0);
+            let available = ui.available_height();
+            let tree_height = (available * self.tree_fraction[pane]).max(65.0);
             let rows = tab.tree_rows();
             let mut toggle = None;
             let mut open = None;
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(("local-tree", self.local_active)).max_height(tree_height)
-                    .auto_shrink([false, false]).show_rows(ui, 24.0, rows.len(), |ui, range| {
+                    .auto_shrink([false, false]).show_rows(ui, 25.0, rows.len(), |ui, range| {
                         for i in range {
                             let (path, depth, expanded) = &rows[i];
-                            ui.horizontal(|ui| {
-                                ui.add_space((*depth as f32 * 13.0).min(160.0));
-                                if ui.small_button(if *expanded { "▼" } else { "▶" }).clicked() { toggle = Some(path.clone()); }
-                                if ui.selectable_label(tab.folder == *path, filename(path)).on_hover_text(path.display().to_string()).clicked() { open = Some(path.clone()); }
-                            });
+                            let (click, expand, over) = telegram_tree_row(ui, *depth, true, *expanded, tab.folder == *path,
+                                &filename(path), "", "□");
+                            if over && self.drag.as_ref().is_some_and(|d| d.pane != pane) {
+                                self.drop_target = Some((pane, PanelTarget::Local(path.clone())));
+                            }
+                            if expand { toggle = Some(path.clone()); }
+                            if click { open = Some(path.clone()); }
                         }
                     });
             });
+            tree_resize(ui, &mut self.tree_fraction[pane], available);
             if let Some(path) = toggle {
                 if !tab.expanded.remove(&path) { tab.expanded.insert(path); }
                 dirty = true;
@@ -581,37 +835,50 @@ impl App {
                     if ui.small_button(filename(&path)).clicked() { tab.navigate(path); dirty = true; }
                 }
             });
-            ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter files and folders").desired_width(f32::INFINITY));
+            if ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter files and folders").desired_width(f32::INFINITY)).changed() { tab.selected.clear(); tab.anchor = None; }
             if let Some(error) = &tab.error { ui.colored_label(Color32::LIGHT_RED, error); }
-            ui.horizontal(|ui| {
-                if ui.button("Select visible").clicked() {
-                    let filter = tab.filter.to_lowercase();
-                    tab.selected.extend(tab.entries.iter().filter(|e| e.name.to_lowercase().contains(&filter)).map(|e| e.path.clone()));
-                }
-                if ui.button("Clear").clicked() { tab.selected.clear(); }
-                ui.label(format!("{} selected", tab.selected.len()));
-            });
+            ui.label(format!("{} selected", tab.selected.len()));
             ui.separator();
             let height = (ui.available_height() - 97.0).max(65.0);
             let mut navigate = None;
             let filter = tab.filter.to_lowercase();
             let visible: Vec<_> = tab.entries.iter().filter(|e| e.name.to_lowercase().contains(&filter)).collect();
+            let ordered: Vec<_> = visible.iter().map(|e| e.path.clone()).collect();
+            if self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A)) {
+                tab.selected = ordered.iter().cloned().collect();
+            }
             egui::ScrollArea::vertical().id_salt(("local-files", self.local_active)).max_height(height).auto_shrink([false, false])
-                .show_rows(ui, 26.0, visible.len(), |ui, row_range| {
+                .show_rows(ui, 25.0, visible.len(), |ui, row_range| {
                     for i in row_range {
                         let entry = visible[i];
-                        ui.horizontal(|ui| {
-                            let mut selected = tab.selected.contains(&entry.path);
-                            if ui.checkbox(&mut selected, "").changed() {
-                                if selected { tab.selected.insert(entry.path.clone()); } else { tab.selected.remove(&entry.path); }
+                        let detail = if entry.dir { "<DIR>".to_owned() } else { bytes(entry.size) };
+                        let row = file_row(ui, &entry.name, &detail, entry.dir, tab.selected.contains(&entry.path));
+                        if entry.dir && self.drag.as_ref().is_some_and(|d| d.pane != pane) &&
+                            ui.input(|i| i.pointer.interact_pos().is_some_and(|p| row.rect.intersect(ui.clip_rect()).contains(p))) {
+                            self.drop_target = Some((pane, PanelTarget::Local(entry.path.clone())));
+                        }
+                        if row.clicked() {
+                            self.focused = pane;
+                            select_row(&mut tab.selected, &mut tab.anchor, &ordered, &entry.path, ui.input(|i| i.modifiers));
+                        }
+                        if row.double_clicked() && entry.dir { navigate = Some(entry.path.clone()); }
+                        if row.drag_started_by(egui::PointerButton::Primary) {
+                            self.focused = pane;
+                            if !tab.selected.contains(&entry.path) {
+                                tab.selected.clear(); tab.selected.insert(entry.path.clone()); tab.anchor = Some(entry.path.clone());
                             }
-                            if entry.dir {
-                                ui.label(RichText::new("DIR").small().color(ACCENT));
-                                if ui.selectable_label(false, &entry.name).on_hover_text("Open directory").clicked() { navigate = Some(entry.path.clone()); }
-                            } else {
-                                let width = (ui.available_width() - 90.0).max(35.0);
-                                ui.add_sized([width, 22.0], egui::Label::new(&entry.name).truncate()).on_hover_text(&entry.name);
-                                ui.label(RichText::new(bytes(entry.size)).small().color(Color32::GRAY));
+                            self.drag = Some(DragItems { pane, items: DropItems::Local(tab.selected.iter().cloned().collect()) });
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Queue to other panel").clicked() {
+                                if !tab.selected.contains(&entry.path) { tab.selected.clear(); tab.selected.insert(entry.path.clone()); }
+                                dropped = Some(DropItems::Local(tab.selected.iter().cloned().collect()));
+                                ui.close_menu();
+                            }
+                            if ui.add_enabled(entry.dir, egui::Button::new("Open folder")).clicked() { navigate = Some(entry.path.clone()); ui.close_menu(); }
+                            if ui.button("Rename [F2]").clicked() {
+                                self.local_edit = Some((tab.folder.clone(), Some(entry.path.clone()), entry.name.clone()));
+                                ui.close_menu();
                             }
                         });
                     }
@@ -620,12 +887,13 @@ impl App {
             ui.separator();
             let selected: Vec<PathBuf> = tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).map(|e| e.path.clone()).collect();
             let count = selected.len();
+            if count == 1 && self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
+                self.local_edit = Some((tab.folder.clone(), Some(selected[0].clone()), filename(&selected[0])));
+            }
             let has_dirs = selected.iter().any(|p| p.is_dir());
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new(if settings.auto_music { "Queue upload (Music auto) →" } else { "Queue upload →" }).fill(Color32::from_rgb(31, 92, 75))).clicked() {
-                    if let Some(to) = destination.clone() {
-                        jobs.extend(plan_upload(selected.clone(), to, settings.auto_music, settings.recursive));
-                    }
+                if ui.add_enabled(count > 0 && (destination.is_some() || matches!(&other, PanelTarget::Local(_))), egui::Button::new("Queue copy [F5]").fill(Color32::from_rgb(31, 92, 75))).clicked() || (count > 0 && self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5))) {
+                    dropped = Some(DropItems::Local(selected.clone()));
                 }
                 ui.menu_button("More actions…", |ui| {
                     if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Queue originals only")).clicked() {
@@ -661,33 +929,18 @@ impl App {
                 });
             });
             ui.label(RichText::new(format!("{} entries · {}", tab.entries.len(),
-                destination.as_ref().map(|d| d.label.as_str()).unwrap_or("Choose a Telegram channel or topic"))).small().color(Color32::GRAY));
+                destination.as_ref().map(|d| d.label.as_str()).unwrap_or("Choose destination in opposite pane"))).small().color(Color32::GRAY));
         }
         if dirty { self.persist(); }
+        if let Some(items) = dropped {
+            match self.actions_for(items, other) { Ok(a) => jobs.extend(a), Err(e) => self.notice = e }
+        }
         self.enqueue(jobs);
     }
 
-    fn remote_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Telegram");
+    fn remote_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, pane: usize, other: PanelTarget) {
         let mut dirty = false;
-        ui.horizontal_wrapped(|ui| {
-            for (i, tab) in self.remote_tabs.iter().enumerate() {
-                let title = tab.destination.as_ref().map(|d| d.label.clone()).unwrap_or_else(|| format!("Chats {}", i + 1));
-                let short: String = title.chars().take(24).collect();
-                if ui.selectable_label(self.remote_active == i, short).on_hover_text(title).clicked() { self.remote_active = i; }
-            }
-            if ui.button("+").on_hover_text("New Telegram tab").clicked() {
-                self.remote_tabs.push(RemoteTab::new(self.next_tab, RemoteLocation::default()));
-                self.next_tab += 1;
-                self.remote_active = self.remote_tabs.len() - 1;
-                dirty = true;
-            }
-            if ui.add_enabled(self.remote_tabs.len() > 1, egui::Button::new("Close tab")).clicked() {
-                self.remote_tabs.remove(self.remote_active);
-                self.remote_active = self.remote_active.min(self.remote_tabs.len() - 1);
-                dirty = true;
-            }
-        });
+        let mut dropped = None;
         if self.chats.is_empty() {
             ui.label("Use Connect / refresh chats to load your channels and groups.");
             if dirty { self.persist(); }
@@ -700,7 +953,6 @@ impl App {
         let mut actions = vec![];
         let is_busy = self.read_active.is_some();
         let settings = self.state.settings.clone();
-        let local_folder = self.local_tabs[self.local_active].folder.clone();
         let tab = &mut self.remote_tabs[self.remote_active];
         ui.add(egui::TextEdit::singleline(&mut tab.tree_filter).hint_text("Find chat or topic, name or ID").desired_width(f32::INFINITY));
         let tree_filter = tab.tree_filter.to_lowercase();
@@ -718,7 +970,8 @@ impl App {
                 }
             }
         }
-        let tree_height = (ui.available_height() * 0.44).clamp(96.0, 300.0);
+        let available = ui.available_height();
+        let tree_height = (available * self.tree_fraction[pane]).max(65.0);
         let mut choice = None;
         let mut group = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -738,48 +991,75 @@ impl App {
                                 Some(t) => (t.title.clone(), format!("#{}", t.id), "#"),
                                 None => (chat.name(), chat.id.to_string(), if expandable { "▣" } else if chat.kind == "channel" { "◈" } else { "□" }),
                             };
-                            let (click, toggle) = telegram_tree_row(ui, depth, expandable, expanded || !tree_filter.is_empty(), selected, &name, &id, icon);
+                            let (click, toggle, over) = telegram_tree_row(ui, depth, expandable, expanded || !tree_filter.is_empty(), selected, &name, &id, icon);
+                            if over && self.drag.as_ref().is_some_and(|d| d.pane != pane) {
+                                let target = if let Some(t) = topic {
+                                    PanelTarget::Telegram(Destination { chat: chat.id, topic: Some(t.id), label: format!("{} / {}", chat.name(), t.title), pending_title: None })
+                                } else if expandable { PanelTarget::Forum(chat.id) }
+                                else { PanelTarget::Telegram(Destination { chat: chat.id, topic: None, label: chat.name(), pending_title: None }) };
+                                self.drop_target = Some((pane, target));
+                            }
                             if toggle && expandable {
                                 if !tab.expanded.remove(&chat.id) { tab.expanded.insert(chat.id); }
                                 dirty = true;
                             }
                             if click {
                                 if let Some(t) = topic {
-                                    choice = Some(Destination { chat: chat.id, topic: Some(t.id), label: format!("{} / {}", chat.name(), t.title) });
+                                    choice = Some(Destination { chat: chat.id, topic: Some(t.id), label: format!("{} / {}", chat.name(), t.title), pending_title: None });
                                 } else if expandable {
                                     // The root is a tree folder, never an ambiguous upload target.
                                     group = Some(chat.id);
                                 } else {
-                                    choice = Some(Destination { chat: chat.id, topic: None, label: chat.name() });
+                                    choice = Some(Destination { chat: chat.id, topic: None, label: chat.name(), pending_title: None });
                                 }
                             }
                         });
                     }
                 });
         });
+        tree_resize(ui, &mut self.tree_fraction[pane], available);
         if let Some(chat) = group {
             tab.chat = Some(chat); tab.destination = None; tab.export = None; tab.selected.clear();
             tab.expanded.insert(chat); tab.auto_pending = false; dirty = true;
         }
         if let Some(destination) = choice { tab.choose(destination); dirty = true; }
 
+        let current_forum = tab.chat.and_then(|id| self.chats.iter().find(|c| c.id == id && !c.topics.is_empty())).map(|c| c.id);
+        if let Some(chat) = current_forum {
+            if ui.button("New topic [F7]").clicked() || (self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F7))) {
+                self.create_topic = Some((tab.id, chat, String::new()));
+            }
+            let pending: Vec<_> = self.state.jobs.iter().filter_map(|j| match &j.action {
+                Action::CreateTopic { to } if j.status != Status::Done && to.chat == chat && j.settings.namespace == settings.namespace => Some(to.clone()),
+                _ => None,
+            }).collect();
+            for to in pending {
+                let row = ui.selectable_label(tab.destination.as_ref() == Some(&to), format!("[queued topic] {}", to.pending_title.as_deref().unwrap_or(&to.label)));
+                if self.drag.as_ref().is_some_and(|d| d.pane != pane) &&
+                    ui.input(|i| i.pointer.interact_pos().is_some_and(|p| row.rect.intersect(ui.clip_rect()).contains(p))) {
+                    self.drop_target = Some((pane, PanelTarget::Telegram(to.clone())));
+                }
+                if row.clicked() {
+                    tab.choose(to); dirty = true;
+                }
+            }
+        }
         if let Some(target) = tab.destination.clone() {
+            if target.pending_title.is_some() {
+                ui.label(format!("{} · waiting for confirmed topic ID", target.label));
+                ui.label("Queue files from the other pane now; creation runs first.");
+                if dirty { self.persist(); }
+                return;
+            }
             ui.label(RichText::new(format!("{}  ·  {}{}", target.label, target.chat, target.topic.map(|id| format!("/#{id}")).unwrap_or_default())).color(ACCENT).strong());
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(!is_busy, egui::Button::new(format!("Refresh files (last {})", settings.recent_limit))).clicked() {
                     work = Some(Work::Browse { settings: settings.clone(), target: target.clone(), tab: tab.id });
                     tab.auto_pending = false;
                 }
-                if let Some(export) = &tab.export {
-                    if ui.button("Select visible").clicked() {
-                        let filter = tab.filter.to_lowercase();
-                        tab.selected.extend(export.messages.iter().filter(|m| m.file.to_lowercase().contains(&filter)).map(|m| m.id));
-                    }
-                }
-                if ui.button("Clear").clicked() { tab.selected.clear(); }
                 ui.label(format!("{} selected", tab.selected.len()));
             });
-            ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter media files").desired_width(f32::INFINITY));
+            if ui.add(egui::TextEdit::singleline(&mut tab.filter).hint_text("Filter media files").desired_width(f32::INFINITY)).changed() { tab.selected.clear(); tab.anchor = None; }
             if work.is_none() && tab.auto_pending && settings.auto_browse && !is_busy {
                 work = Some(Work::Browse { settings: settings.clone(), target: target.clone(), tab: tab.id });
                 tab.auto_pending = false;
@@ -788,18 +1068,34 @@ impl App {
             if let Some(export) = &tab.export {
                 let filter = tab.filter.to_lowercase();
                 let files: Vec<_> = export.messages.iter().filter(|m| m.file.to_lowercase().contains(&filter)).collect();
+                let ordered: Vec<_> = files.iter().map(|m| m.id).collect();
+                if self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A)) {
+                    tab.selected = ordered.iter().copied().collect();
+                }
                 egui::ScrollArea::vertical().id_salt(("remote-files", tab.id)).max_height(height).auto_shrink([false, false])
-                    .show_rows(ui, 26.0, files.len(), |ui, range| {
+                    .show_rows(ui, 25.0, files.len(), |ui, range| {
                         for i in range {
                             let file = files[i];
-                            ui.horizontal(|ui| {
-                                let mut checked = tab.selected.contains(&file.id);
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked { tab.selected.insert(file.id); } else { tab.selected.remove(&file.id); }
+                            let row = file_row(ui, &file.file, &format!("#{}", file.id), false, tab.selected.contains(&file.id));
+                            if row.clicked() {
+                                self.focused = pane;
+                                select_row(&mut tab.selected, &mut tab.anchor, &ordered, &file.id, ui.input(|i| i.modifiers));
+                            }
+                            if row.drag_started_by(egui::PointerButton::Primary) {
+                                self.focused = pane;
+                                if !tab.selected.contains(&file.id) {
+                                    tab.selected.clear(); tab.selected.insert(file.id); tab.anchor = Some(file.id);
                                 }
-                                let width = (ui.available_width() - 75.0).max(30.0);
-                                ui.add_sized([width, 22.0], egui::Label::new(&file.file).truncate()).on_hover_text(&file.file);
-                                ui.label(RichText::new(format!("#{}", file.id)).small().color(Color32::GRAY));
+                                self.drag = Some(DragItems { pane, items: DropItems::Remote(Export { id: export.id,
+                                    messages: export.messages.iter().filter(|m| tab.selected.contains(&m.id)).cloned().collect() }, target.clone()) });
+                            }
+                            row.context_menu(|ui| {
+                                if ui.button("Queue to other panel").clicked() {
+                                    if !tab.selected.contains(&file.id) { tab.selected.clear(); tab.selected.insert(file.id); }
+                                    dropped = Some(DropItems::Remote(Export { id: export.id,
+                                        messages: export.messages.iter().filter(|m| tab.selected.contains(&m.id)).cloned().collect() }, target.clone()));
+                                    ui.close_menu();
+                                }
                             });
                         }
                     });
@@ -810,11 +1106,11 @@ impl App {
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!tab.selected.is_empty() && tab.export.is_some(), egui::Button::new("← Queue download")).clicked() {
+                if ui.add_enabled(!tab.selected.is_empty() && tab.export.is_some(), egui::Button::new("Queue copy [F5]")).clicked() || (self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5))) {
                     if let Some(export) = &tab.export {
                         let selected = Export { id: export.id,
                             messages: export.messages.iter().filter(|m| tab.selected.contains(&m.id)).cloned().collect() };
-                        actions.push(Action::Download { export: selected, folder: local_folder, from: target.label.clone() });
+                        if !selected.messages.is_empty() { dropped = Some(DropItems::Remote(selected, target.clone())); }
                     }
                 }
                 ui.menu_button("Copy location to…", |ui| {
@@ -836,7 +1132,86 @@ impl App {
         }
         if dirty { self.persist(); }
         if let Some(work) = work { self.start_work(ctx, work, "Reading selected Telegram location".into(), None); }
+        if let Some(items) = dropped {
+            match self.actions_for(items, other) { Ok(a) => actions.extend(a), Err(e) => self.notice = e }
+        }
         self.enqueue(actions);
+    }
+
+    fn local_edit_window(&mut self, ctx: &egui::Context) {
+        let Some((folder, source, mut name)) = self.local_edit.take() else { return; };
+        let mut open = true;
+        let mut confirm = false;
+        egui::Window::new(if source.is_some() { "Rename" } else { "New folder" }).open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.label(folder.display().to_string());
+            ui.text_edit_singleline(&mut name);
+            if ui.button("Apply").clicked() { confirm = true; }
+        });
+        if confirm {
+            let name = name.trim();
+            let valid = !name.is_empty() && name != "." && name != ".." &&
+                !name.ends_with('.') && !name.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c));
+            if !valid { self.notice = "Invalid file or folder name".into(); return; }
+            let target = folder.join(name);
+            let result = if let Some(source) = source {
+                if self.active.is_some() {
+                    self.notice = "Pause transfers before renaming a local file or folder.".into();
+                    return;
+                }
+                rename_no_replace(&source, &target)
+            } else { fs::create_dir(&target) };
+            match result {
+                Ok(()) => { self.notice = format!("Updated {}", target.display()); for t in &mut self.local_tabs { t.tree_cache.clear(); t.refresh(); } }
+                Err(e) => self.notice = format!("Local operation failed: {e}"),
+            }
+        } else if open { self.local_edit = Some((folder, source, name)); }
+    }
+
+    fn topic_window(&mut self, ctx: &egui::Context) {
+        let Some((index, chat, mut title)) = self.create_topic.take() else { return; };
+        let mut open = true;
+        let mut confirm = false;
+        egui::Window::new("Create topic").open(&mut open).collapsible(false).show(ctx, |ui| {
+            ui.label("Create or reuse an exact topic name. Queued uploads will wait for confirmation.");
+            ui.text_edit_singleline(&mut title);
+            if ui.add_enabled(!title.trim().is_empty() && title.trim().chars().count() <= 128, egui::Button::new("Queue topic")).clicked() { confirm = true; }
+        });
+        if confirm {
+            if !self.remote_tabs.iter().any(|t| t.id == index) { self.notice = "Topic tab closed; creation cancelled".into(); return; }
+            let title = title.trim().to_owned();
+            if let Some(group) = self.chats.iter().find(|c| c.id == chat) {
+                let mut matching = group.topics.iter().filter(|t| t.title == title);
+                let existing = matching.next().map(|t| t.id);
+                if matching.next().is_some() {
+                    self.notice = "Multiple topics have that exact title. Select the intended topic by ID.".into();
+                    return;
+                }
+                let to = Destination { chat, topic: existing, label: format!("{} / {}", group.name(), title),
+                    pending_title: existing.is_none().then_some(title.clone()) };
+                if existing.is_some() && !self.state.jobs.iter().any(|j| j.status != Status::Done &&
+                    j.settings.namespace == self.state.settings.namespace &&
+                    matches!(&j.action, Action::CreateTopic { to: d } if d.chat == chat && d.pending_title.as_deref() == Some(title.as_str()))) {
+                    for j in &mut self.state.jobs {
+                        if j.status == Status::Pending && j.settings.namespace == self.state.settings.namespace {
+                            if let Some(d) = j.action.destination_mut() {
+                                if d.chat == chat && d.pending_title.as_deref() == Some(title.as_str()) { *d = to.clone(); }
+                            }
+                        }
+                    }
+                }
+                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == index) { tab.choose(to.clone()); }
+                if to.pending_title.is_some() && !self.state.jobs.iter().any(|j| j.status != Status::Done &&
+                    j.settings.namespace == self.state.settings.namespace && matches!(&j.action, Action::CreateTopic { to: d } if d == &to)) {
+                    let dependent = self.state.jobs.iter().position(|j| j.status == Status::Pending && j.settings.namespace == self.state.settings.namespace &&
+                        j.action.destination().is_some_and(|d| d.chat == to.chat && d.pending_title == to.pending_title));
+                    self.enqueue(vec![Action::CreateTopic { to }]);
+                    if let Some(i) = dependent {
+                        if let Some(job) = self.state.jobs.pop() { self.state.jobs.insert(i, job); }
+                        self.persist();
+                    }
+                } else { self.persist(); }
+            }
+        } else if open { self.create_topic = Some((index, chat, title)); }
     }
 
     fn queue_panel(&mut self, ctx: &egui::Context) {
@@ -1022,6 +1397,7 @@ impl App {
                     ui.label("Reconnect timeout (s)"); ui.add(egui::DragValue::new(&mut draft.reconnect_secs).range(10..=600));
                     ui.label("Read timeout (s)"); ui.add(egui::DragValue::new(&mut draft.query_secs).range(15..=1800));
                 });
+                ui.checkbox(&mut draft.clock_fallback, "Retry safe clock initialization failures with system clock / alternative NTP hosts");
                 ui.checkbox(&mut draft.tdl_debug, "Enable verbose TDL debug logging");
                 ui.label(RichText::new("Leave read namespace empty to reuse your login: queries wait for the next transfer batch. For live browsing during a long upload, independently log in to the SAME Telegram account in a separate namespace, then enter its name here. No session data is copied.").small());
                 ui.separator();
@@ -1067,6 +1443,7 @@ impl App {
             self.state.settings = self.draft.clone();
             if reset {
                 self.chats.clear();
+                self.create_topic = None;
                 for tab in &mut self.remote_tabs { tab.reset(); }
             }
             self.persist();
@@ -1089,13 +1466,43 @@ impl eframe::App for App {
             }
         }
         self.toolbar(ctx);
-        self.queue_panel(ctx);
+        if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F9)) { self.queue_visible = !self.queue_visible; }
+        if self.queue_visible { self.queue_panel(ctx); }
+        self.drop_target = None;
+        let mut pane_rects = [egui::Rect::NOTHING; 2];
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.columns(2, |columns| {
-                columns[0].push_id("left", |ui| self.local_panel(ui));
-                columns[1].push_id("right", |ui| self.remote_panel(ui, ctx));
+            let max_left = (ui.available_width() - 320.0).max(320.0);
+            let default_left = ui.available_width() * 0.5;
+            egui::SidePanel::left("browser-left").resizable(true).default_width(default_left).width_range(320.0..=max_left).show_inside(ui, |column| {
+                pane_rects[0] = column.available_rect_before_wrap();
+                if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| pane_rects[0].contains(p))) { self.focused = 0; }
+                column.push_id(0, |ui| self.browser_panel(ui, ctx, 0));
+                if self.drag.as_ref().is_some_and(|d| d.pane != 0) && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| pane_rects[0].contains(p))) {
+                    column.painter().rect_stroke(pane_rects[0], 5.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                }
+            });
+            egui::CentralPanel::default().show_inside(ui, |column| {
+                pane_rects[1] = column.available_rect_before_wrap();
+                if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| pane_rects[1].contains(p))) { self.focused = 1; }
+                column.push_id(1, |ui| self.browser_panel(ui, ctx, 1));
+                if self.drag.as_ref().is_some_and(|d| d.pane != 1) && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| pane_rects[1].contains(p))) {
+                    column.painter().rect_stroke(pane_rects[1], 5.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                }
             });
         });
+        if ctx.input(|i| i.pointer.any_released() || !i.pointer.primary_down()) {
+            if let Some(drag) = self.drag.take() {
+                if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let pane = 1 - drag.pane;
+                    if pane_rects[pane].contains(p) && ctx.input(|i| i.pointer.any_released()) {
+                        let target = self.drop_target.take().filter(|(i, _)| *i == pane).map(|(_, t)| t).unwrap_or_else(|| self.panel_target(pane));
+                        match self.actions_for(drag.items, target) { Ok(a) => self.enqueue(a), Err(e) => self.notice = e }
+                    }
+                }
+            }
+        }
+        self.topic_window(ctx);
+        self.local_edit_window(ctx);
         if self.settings_open { self.settings_window(ctx); }
         self.tick_queue(ctx);
     }
@@ -1122,4 +1529,22 @@ fn main() -> eframe::Result<()> {
     };
     eframe::run_native(&format!("Enricher {VERSION}"), options,
         Box::new(move |cc| Ok(Box::new(App::new(cc, store, state)))))
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    #[test]
+    fn explorer_selection_ranges_and_toggle() {
+        let mut selected = BTreeSet::new();
+        let mut anchor = None;
+        let rows = [1, 2, 3, 4, 5];
+        select_row(&mut selected, &mut anchor, &rows, &2, egui::Modifiers::NONE);
+        select_row(&mut selected, &mut anchor, &rows, &4, egui::Modifiers { shift: true, ..Default::default() });
+        assert_eq!(selected, BTreeSet::from([2, 3, 4]));
+        select_row(&mut selected, &mut anchor, &rows, &3, egui::Modifiers { ctrl: true, ..Default::default() });
+        assert_eq!(selected, BTreeSet::from([2, 4]));
+        select_row(&mut selected, &mut anchor, &rows, &5, egui::Modifiers::NONE);
+        assert_eq!(selected, BTreeSet::from([5]));
+    }
 }

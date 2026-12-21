@@ -117,7 +117,7 @@ pub fn run(job: &Job, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool
     let key = serde_json::to_value((&job.action, &job.settings)).map_err(|e| e.to_string())?;
     let plan = if plan_path.exists() {
         let plan: Plan = read_json(&plan_path)?;
-        if plan.version != 1 || plan.key != key { return Err("Upload checkpoint belongs to a different job/options. Check destination and queue a new job.".into()); }
+        if plan.version != 1 || serde_json::from_value::<(Action, Settings)>(plan.key.clone()).ok().and_then(|v| serde_json::to_value(v).ok()).as_ref() != Some(&key) { return Err("Upload checkpoint belongs to a different job/options. Check destination and queue a new job.".into()); }
         plan
     } else {
         pause(stop)?;

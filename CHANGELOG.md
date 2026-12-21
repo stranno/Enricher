@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.3
+
+- Add an original navy/mint/amber Classic theme with the embedded, attributed PxPlus IBM VGA8 font, and retain the previous dark color theme.
+- Make both panes independently support local and Telegram tabs with individual close controls, shared navigation trees, left-aligned rows and adjustable pane/tree dividers.
+- Add Explorer-style click/Ctrl/Shift/Ctrl+A selection, double-click directory navigation, drag-and-drop queueing, contextual actions and keyboard shortcuts.
+- Add local file copy, local rename/new folder, selected Telegram-to-Telegram clone using current TDL forwarding, and queued exact-name topic creation with dependent destination resolution.
+- Default new configurations to system time, use bounded safe read/clock retries and remember a successful fallback for a short cooldown; never blindly repeat a possibly accepted write.
+- Preserve v0.1.2 upload journals and settings; include font attribution and extend regression tests.
+
 ## 0.1.2
 
 - Align Telegram roots and topics in one left-aligned tree with persistent branches, icons and distinct IDs.
