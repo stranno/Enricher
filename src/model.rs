@@ -315,7 +315,12 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"namespace":"default","bitrate":192}"#).unwrap();
         assert_eq!(s.bitrate, 192);
         assert!(s.auto_music);
-        assert_eq!(s.ntp, "pool.ntp.org");
+        // A missing clock setting now defaults to system time. An explicit
+        // NTP host from an older configuration must still be preserved.
+        assert!(s.ntp.is_empty());
+        assert!(s.clock_fallback);
+        let explicit: Settings = serde_json::from_str(r#"{"ntp":"pool.ntp.org"}"#).unwrap();
+        assert_eq!(explicit.ntp, "pool.ntp.org");
     }
     #[test]
     fn companion_selection_does_not_send_duplicate_mp3() {

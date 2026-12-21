@@ -200,7 +200,7 @@ fn telegram_tree_row(ui: &mut egui::Ui, depth: usize, expandable: bool, expanded
     let start = rect.left() + 6.0 + depth as f32 * 23.0;
     if depth > 0 {
         let x = rect.left() + 14.0;
-        let stroke = egui::Stroke::new(1.0, visuals.widgets.noninteractive.bg_stroke.color);
+        let stroke = egui::Stroke::new(1.0_f32, visuals.widgets.noninteractive.bg_stroke.color);
         painter.line_segment([egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())], stroke);
         painter.line_segment([egui::pos2(x, rect.center().y), egui::pos2(start, rect.center().y)], stroke);
     }
@@ -282,7 +282,7 @@ fn select_row<T: Ord + Clone>(selected: &mut BTreeSet<T>, anchor: &mut Option<T>
 }
 fn tree_resize(ui: &mut egui::Ui, fraction: &mut f32, height: f32) {
     let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 8.0), egui::Sense::drag());
-    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color));
+    ui.painter().hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color));
     if r.dragged() { *fraction = (*fraction + r.drag_delta().y / height.max(100.0)).clamp(0.15, 0.65); }
     r.on_hover_cursor(egui::CursorIcon::ResizeVertical);
 }
@@ -1478,7 +1478,7 @@ impl eframe::App for App {
                 if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| pane_rects[0].contains(p))) { self.focused = 0; }
                 column.push_id(0, |ui| self.browser_panel(ui, ctx, 0));
                 if self.drag.as_ref().is_some_and(|d| d.pane != 0) && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| pane_rects[0].contains(p))) {
-                    column.painter().rect_stroke(pane_rects[0], 5.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                    column.painter().rect_stroke(pane_rects[0], 5.0, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Inside);
                 }
             });
             egui::CentralPanel::default().show_inside(ui, |column| {
@@ -1486,7 +1486,7 @@ impl eframe::App for App {
                 if ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| pane_rects[1].contains(p))) { self.focused = 1; }
                 column.push_id(1, |ui| self.browser_panel(ui, ctx, 1));
                 if self.drag.as_ref().is_some_and(|d| d.pane != 1) && ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| pane_rects[1].contains(p))) {
-                    column.painter().rect_stroke(pane_rects[1], 5.0, egui::Stroke::new(2.0, ACCENT), egui::StrokeKind::Inside);
+                    column.painter().rect_stroke(pane_rects[1], 5.0, egui::Stroke::new(2.0_f32, ACCENT), egui::StrokeKind::Inside);
                 }
             });
         });
