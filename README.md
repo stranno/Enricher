@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.4, experimental)
+## Current version (0.1.5, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -33,11 +33,11 @@ Click **Check tools**, then **Connect / refresh chats**. Start with a private te
 
 1. Use **+** on either pane to open a local or Telegram tab. Close individual tabs with ×. Drag the center divider or tree/list divider to resize. Select by click, Ctrl+click, Shift+click or Ctrl+A; double-click directories to enter them.
 2. Expand the Telegram tree and select a channel or an exact forum topic. IDs are always shown; selecting a location can automatically load recent media (configurable).
-3. Select local files or directories, then **Queue copy [F5]** or drag the selection to the destination pane (including a specific folder/topic row). The Music auto profile is enabled by default; FLAC becomes an enriched FLAC copy and a FLAME MP3, while MP3 is tagged without encoding. For other file types the original is used. **More actions → Queue originals only** bypasses all enrichment. Folder jobs resolve directory contents at execution; configure recursion in Settings. If matching FLAC and MP3 filenames in the same folder are both selected, the existing MP3 is omitted in Music auto mode and regenerated from the FLAC; it remains untouched locally.
+3. Select local files or directories, then **Queue copy [F5]** or drag the selection to the destination pane (including a specific folder/topic row). The Music auto profile is enabled by default; FLAC becomes an enriched FLAC copy and a FLAME MP3, while MP3 is tagged without encoding. For other file types the original is used. **More actions** offers three explicit per-selection profiles: **Transfer originals**, **Convert & transfer** (unchanged FLAC + a validated FLAME MP3, no online requests or new ReplayGain scans), and **Enrich, convert & transfer** (the complete music pipeline regardless of the automatic profile setting). Folder jobs resolve directory contents at execution; configure recursion in Settings. If matching FLAC and MP3 filenames in the same folder are both selected, the existing MP3 is omitted in the conversion/enrichment profiles and regenerated from the FLAC; it remains untouched locally.
 4. Select one directory and a forum group root, then **More actions → Queue folder → topics (originals)** to use ForumClone's folder-to-topic mode (no music processing). The destination is explicitly confirmed.
 5. To download, open a local tab opposite a Telegram tab and select remote files; press F5 or drag them to the destination local pane. To copy selected remote messages, open Telegram tabs in both panes, select a distinct destination and queue the selection in the same way. All drops enqueue work, never upload immediately.
 6. To copy an entire location, open two Telegram tabs, select the source location and a destination forum topic, then in the source tab use **Copy location to…**. This explicitly copies all eligible media, not just the visible export or checked rows. ForumClone uses its own incremental checkpoints. Copy only material you are authorized to manage.
-7. **More actions → Enrich copies locally** exports the enriched FLAC and MP3 pair (or an enriched MP3 copy) to a chosen folder without upload. **MP3 only** retains the original manual conversion workflow. Existing local outputs are never overwritten.
+7. **More actions → Enrich copies locally** exports the enriched FLAC and MP3 pair (or an enriched MP3 copy) to a chosen folder without upload. **MP3 only** converts FLAC locally without online enrichment or new ReplayGain. Copy/export mode checks all output names before processing and never overwrites existing targets. **Enrich originals in place…** is an explicit, confirmed alternative: validate the new version before replacing the original, refuse existing companion MP3s, and keep a same-directory `.enricher-backup` if publishing fails. Do not edit the source concurrently. If interrupted, inspect the original, backup and any companion before retrying; two separate files cannot be committed atomically.
 8. **Inspect with FFprobe** creates FFprobe JSON reports in the application data directory. The Activity panel displays the report.
 9. Select a forum group/topic and press **F7** or **New topic** to queue the creation of a topic (reuse exact names). The pending topic becomes a selectable destination immediately. Later jobs receive its actual ID only after the creation confirmation. F7 in a local tab creates a directory; F2 renames a selected local item, without replacing an existing target. F9 toggles the queue.
 
@@ -45,7 +45,7 @@ Click **Check tools**, then **Connect / refresh chats**. Start with a private te
 
 ### Refresh Telegram while transferring
 
-The navigation and transfer workers are independent. Refreshing chats or media is always available during an upload. TDL uses an exclusive Bolt database per namespace: with the default single namespace, requests wait for the next eligible transfer batch and get priority before another batch begins. During media preparation they can run immediately. A single very large upload or folder-to-topic operation cannot be interrupted for a query unless you pause it.
+The navigation and transfer workers are independent. Refreshing chats or media is always available during an upload. TDL uses an exclusive Bolt database per namespace: with the default single namespace, requests wait for the next eligible transfer batch and get priority before another batch begins. The status shows whether a query is waiting or running. Same-session batches are bounded to twice the configured concurrency (2–16 files), while independent sessions retain the larger batches. During media preparation they can run immediately. A single very large upload or folder-to-topic operation cannot be interrupted for a query unless you pause it.
 
 For true simultaneous browsing, independently log in to the **same Telegram account** in another namespace (for example `enricher-read`) using TDL's standard login:
 
@@ -54,6 +54,10 @@ tdl -n enricher-read --ntp pool.ntp.org login -T qr
 ```
 
 Then enter `enricher-read` in **Settings → Read namespace (optional)**. Leave the main namespace unchanged. This optional login is used only for queries. Do not copy a session database or use a different account: Enricher does not compare the accounts automatically. The configured transfer concurrency still applies to files inside each transfer batch.
+
+### Music job summaries
+
+FLAME disables its histogram and reports compact live progress. Expand **Music summary** on a job to see metadata/lyrics/artwork sources, ReplayGain and conversion results, validated variants and whether they were confirmed by Telegram or saved locally. **Copy music summary** copies all retained reports, independently of the bounded Activity log. Reports stay with their jobs until they are removed. Provider responses are cached briefly in memory for identical requests, remain subject to exact matching, and HTTP 429/503 triggers a cooldown without per-track retry delays.
 
 ### Clock and network recovery
 
@@ -71,7 +75,7 @@ The queue and settings persist in `%LOCALAPPDATA%\Enricher\state.json`; probes a
 
 - Experimental desktop application; live Telegram operations and Windows behavior require user testing. It is not a full FTP replacement yet.
 - Only channels and groups are shown; personal chats/Saved Messages are not exposed as destinations in this version. No automatic Telegram login, destructive actions, deletion, or background uploads at startup.
-- Recent file browsing is bounded and optionally automatic; no full-history paging or continuous sync yet. Local-to-local copying supports files only, not directory trees. Remote rename/delete/edit is not exposed. Local directory uploads skip symlinks/junctions for safety. Folder-to-topic jobs use ForumClone directly.
+- Recent file browsing is bounded and optionally automatic; no full-history paging or continuous sync yet. Local-to-local copying supports files only, not directory trees. Remote rename/delete/edit is not exposed: the current backend has no standalone topic-renaming or existing-message editing command; full ForumClone topic synchronization is a separate operation. Local directory uploads skip symlinks/junctions for safety. Folder-to-topic jobs use ForumClone directly.
 - On partial failure or unexpected termination a transfer is marked **Check destination**; a user-requested interruption is marked **Paused**. Confirmed upload receipts survive restarts, but an unconfirmed in-flight send is ambiguous. Do not retry blindly. Existing pre-0.1.2 interrupted jobs have no upload receipts. Read-only queries can be cancelled independently. The controlled transfer uses a private Windows Job Object to stop descendants with the parent; it fails closed if the process cannot be contained.
 - The automatic music profile supports FLAC and MP3 initially. Online lookup sends textual track identifiers and duration to the selected services; disable these options in Settings for offline enrichment. Missing/ambiguous results remain missing. Existing embedded lyrics suppress all lyrics lookups, and matching downloaded LRC is preferred over plain lyrics. File tags are copied via FFmetadata; unusual ID3 frames and additional artwork beyond the first attached cover are not guaranteed. Each staged result is checked for codec, duration, key tags, artwork and lyrics before sending. The original source is unchanged.
 - Track ReplayGain is measured with FFmpeg's replaygain filter; album gain is not calculated, and source album tags are not applied to derived MP3. The shared recording ID is written to both variants; automatic consumption of that ID by Replay and chat-level catalogs are future integration work.

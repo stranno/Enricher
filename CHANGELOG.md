@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.5
+
+- Add explicit original, convert-and-transfer, and enrich-convert-and-transfer profiles; preserve the original FLAC in conversion-only mode, with no external lookups or new ReplayGain scans.
+- Preflight local output collisions; add explicitly confirmed in-place metadata enrichment with a durable recovery copy and no companion overwrite.
+- Use compact live FLAME progress instead of histogram spam; retain per-source metadata, lyric, artwork, ReplayGain, validation and transfer/save outcomes independently of the bounded activity log.
+- Reduce same-namespace batch sizes, expose waiting versus running query status, and keep independent read-session concurrency.
+- Skip provider cooldown delays and cache bounded, short-lived identical successful API responses while preserving strict matching.
+- Retain existing queue/checkpoint compatibility; add regression tests for progress parsing and output collisions.
+
 ## 0.1.4
 
 - Enforce Enricher's dark palette preference from initialization, ignoring Windows light/dark appearance changes. Restore the selected Classic or Modern palette on the first frame.

@@ -116,9 +116,11 @@ pub struct Export {
 pub enum Action {
     Upload { files: Vec<PathBuf>, to: Destination },
     MusicUpload { file: PathBuf, to: Destination },
+    ConvertUpload { roots: Vec<PathBuf>, to: Destination, recursive: bool },
     FolderUpload { roots: Vec<PathBuf>, to: Destination, recursive: bool, music: bool },
     FolderTopics { root: PathBuf, to: Destination, recursive: bool },
     Enrich { file: PathBuf, folder: PathBuf },
+    EnrichInPlace { file: PathBuf },
     Download { export: Export, folder: PathBuf, from: String },
     Probe { file: PathBuf },
     Convert { file: PathBuf, folder: PathBuf },
@@ -129,14 +131,14 @@ pub enum Action {
 }
 impl Action {
     pub fn is_transfer(&self) -> bool {
-        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. } | Self::CopyRemote { .. } | Self::CreateTopic { .. })
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::ConvertUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. } | Self::CopyRemote { .. } | Self::CreateTopic { .. })
     }
     pub fn is_checkpointed_upload(&self) -> bool {
-        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::FolderUpload { .. })
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::ConvertUpload { .. } | Self::FolderUpload { .. })
     }
     pub fn destination_mut(&mut self) -> Option<&mut Destination> {
         match self {
-            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::FolderUpload { to, .. }
+            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::ConvertUpload { to, .. } | Self::FolderUpload { to, .. }
             | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
             | Self::CreateTopic { to } => Some(to),
             _ => None,
@@ -144,7 +146,7 @@ impl Action {
     }
     pub fn destination(&self) -> Option<&Destination> {
         match self {
-            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::FolderUpload { to, .. }
+            Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::ConvertUpload { to, .. } | Self::FolderUpload { to, .. }
             | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
             | Self::CreateTopic { to } => Some(to),
             _ => None,
@@ -154,9 +156,11 @@ impl Action {
         match self {
             Self::Upload { files, to } => format!("Upload {} file(s) → {}", files.len(), to.label),
             Self::MusicUpload { file, to } => format!("Music · {} → {}", filename(file), to.label),
+            Self::ConvertUpload { roots, to, .. } => format!("Convert & transfer {} selection(s) → {}", roots.len(), to.label),
             Self::FolderUpload { roots, to, .. } => format!("Upload {} selection(s) → {}", roots.len(), to.label),
             Self::FolderTopics { root, to, .. } => format!("Folders → topics · {} → {}", filename(root), to.label),
             Self::Enrich { file, .. } => format!("Enrich · {}", filename(file)),
+            Self::EnrichInPlace { file } => format!("Enrich original · {}", filename(file)),
             Self::Download { export, folder, from } => format!("Download {} file(s) · {} → {}", export.messages.len(), from, folder.display()),
             Self::Probe { file } => format!("Inspect {}", filename(file)),
             Self::Convert { file, .. } => format!("FLAME · {}", filename(file)),
@@ -178,6 +182,15 @@ impl Status {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MusicReport {
+    pub source: String,
+    pub detail: String,
+    pub variants: usize,
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Job {
     pub id: u64,
     pub action: Action,
@@ -185,6 +198,8 @@ pub struct Job {
     pub status: Status,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub music_reports: Vec<MusicReport>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -303,7 +318,7 @@ mod tests {
         let store = Store::open(dir.path().into()).unwrap();
         let mut s = State::default();
         s.jobs.push(Job { id: 8, action: Action::Probe { file: "x.flac".into() },
-            settings: s.settings.clone(), status: Status::Running, detail: String::new() });
+            settings: s.settings.clone(), status: Status::Running, detail: String::new(), music_reports: vec![] });
         store.save(&s).unwrap();
         let restored = store.load().unwrap();
         assert_eq!(restored.jobs[0].status, Status::Review);

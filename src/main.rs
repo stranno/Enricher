@@ -340,6 +340,8 @@ struct App {
     read_tx: Sender<Event>,
     read_rx: Receiver<Event>,
     read_active: Option<String>,
+    read_waiting: bool,
+    encoding: Option<(String, u64, u64)>,
     read_cancel: Option<Arc<AtomicBool>>,
     stopping_transfer: bool,
     progress: TransferProgress,
@@ -391,7 +393,7 @@ impl App {
         let (read_tx, read_rx) = mpsc::channel();
         Self { store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
-            cancel: None, read_tx, read_rx, read_active: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
+            cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
     }
 
@@ -431,6 +433,7 @@ impl App {
             }
             self.append_log(&format!("\n--- {label} (read session {}) ---\n", settings.namespace));
             self.read_active = Some(label);
+            self.read_waiting = false;
             self.read_cancel = Some(worker::start(work, self.read_tx.clone(), ctx.clone()));
             return;
         }
@@ -440,6 +443,7 @@ impl App {
         self.append_log(&format!("\n--- {label} ---\n"));
         self.stopping_transfer = false;
         self.progress = TransferProgress::default();
+        self.encoding = None;
         self.cancel = Some(worker::start(work, self.tx.clone(), ctx.clone()));
     }
 
@@ -454,7 +458,7 @@ impl App {
         for action in actions {
             let id = self.state.next_id;
             self.state.next_id = id.saturating_add(1);
-            self.state.jobs.push(Job { id, action, settings: self.state.settings.clone(), status: Status::Pending, detail: String::new() });
+            self.state.jobs.push(Job { id, action, settings: self.state.settings.clone(), status: Status::Pending, detail: String::new(), music_reports: vec![] });
         }
         self.notice = format!("{count} job(s) added. Review the destination, then Start queue.");
         // New jobs do not get silently incorporated into an already running session.
@@ -481,14 +485,35 @@ impl App {
                 Event::Confirmed { name } => {
                     if let Some(row) = self.progress.files.get_mut(&name) { row.2 = true; }
                 }
+                Event::ReadWaiting(waiting) => { if read { self.read_waiting = waiting; } }
+                Event::Encoding { name, current, total } => {
+                    if total == 0 { self.progress = TransferProgress::default(); }
+                    self.encoding = Some((name, current, total));
+                }
+                Event::EncodingDone => { self.encoding = None; }
+                Event::MusicReport(report) => {
+                    if let Some(job) = self.active_job.and_then(|id| self.state.jobs.iter_mut().find(|job| job.id == id)) {
+                        if let Some(existing) = job.music_reports.iter_mut().find(|r| r.source == report.source) { *existing = report; }
+                        else { job.music_reports.push(report); }
+                        self.persist();
+                    }
+                }
+                Event::MusicConfirmed(source) => {
+                    if let Some(job) = self.active_job.and_then(|id| self.state.jobs.iter_mut().find(|job| job.id == id)) {
+                        if let Some(report) = job.music_reports.iter_mut().find(|r| r.source == source) { report.confirmed = true; }
+                        self.persist();
+                    }
+                }
                 Event::Done(result) => {
                     let paused = !read && self.stopping_transfer;
                     let job_id = if read {
                         self.read_active = None;
+                        self.read_waiting = false;
                         self.read_cancel = None;
                         None
                     } else {
                         self.active = None;
+                        self.encoding = None;
                         self.cancel = None;
                         self.stopping_transfer = false;
                         self.active_job.take()
@@ -645,6 +670,9 @@ impl App {
                     self.start_work(ctx, Work::Tools(self.state.settings.clone()), "Checking tools".into(), None);
                 }
                 if ui.button("Queue [F9]").clicked() { self.queue_visible = !self.queue_visible; }
+                if self.read_active.is_some() {
+                    ui.label(if self.read_waiting { "Query waiting for current batch" } else { "Reading Telegram" });
+                }
                 if self.read_active.is_some() && ui.button("Cancel query").clicked() {
                     if let Some(cancel) = &self.read_cancel { cancel.store(true, Ordering::Relaxed); }
                 }
@@ -900,8 +928,16 @@ impl App {
                     dropped = Some(DropItems::Local(selected.clone()));
                 }
                 ui.menu_button("More actions…", |ui| {
-                    if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Queue originals only")).clicked() {
+                    if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Transfer originals")).clicked() {
                         if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected.clone(), to, false, settings.recursive)); }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Convert & transfer")).on_hover_text("Original FLAC + new MP3; no online enrichment or ReplayGain calculation. Other files are transferred unchanged. If both same-name FLAC and MP3 are selected, the MP3 is regenerated.").clicked() {
+                        if let Some(to) = destination.clone() { jobs.push(Action::ConvertUpload { roots: selected.clone(), to, recursive: settings.recursive }); }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Enrich, convert & transfer")).on_hover_text("Find missing tags, artwork and lyrics; prepare validated audio variants with configured ReplayGain.").clicked() {
+                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected.clone(), to, true, settings.recursive)); }
                         ui.close_menu();
                     }
                     if ui.add_enabled(count == 1 && has_dirs && forum.is_some(), egui::Button::new("Queue folder → topics (originals)")).clicked() {
@@ -922,6 +958,13 @@ impl App {
                         if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose enriched music output folder").pick_folder() {
                             jobs.extend(music_sources(selected.clone()).into_iter().map(|file| Action::Enrich { file, folder: folder.clone() }));
                         }
+                        ui.close_menu();
+                    }
+                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|p| is_music(p)), egui::Button::new("Enrich originals in place…")).clicked() {
+                        let yes = rfd::MessageDialog::new().set_title("Replace original audio metadata?")
+                            .set_description("Validated enriched copies will replace the selected original files. FLAC audio will not be re-encoded; a new MP3 companion is created. Existing companions are never overwritten. A recovery backup is retained if replacement fails. Close other editors before starting.")
+                            .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
+                        if yes { jobs.extend(music_sources(selected.clone()).into_iter().map(|file| Action::EnrichInPlace { file })); }
                         ui.close_menu();
                     }
                     if ui.add_enabled(count > 0 && selected.iter().all(|p| is_flac(p)), egui::Button::new(format!("MP3 only · {} kbps", settings.bitrate))).clicked() {
@@ -1247,6 +1290,12 @@ impl App {
                     if self.persist() { for id in done { let _ = upload::cleanup(id); } }
                 }
             });
+            if let Some((name, current, total)) = &self.encoding {
+                let fraction = if *total > 0 { *current as f32 / *total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(fraction).text(if *total > 0 {
+                    format!("FLAME · {name} · {:.0}%", fraction * 100.0)
+                } else { format!("FLAME · {name} · encoding…") }));
+            }
             if self.active_job.is_some() && !self.progress.files.is_empty() {
                 let sum: u64 = self.progress.files.values().map(|(current, _, _)| *current).sum();
                 let confirmed = self.progress.files.values().filter(|(_, _, yes)| *yes).count();
@@ -1303,6 +1352,11 @@ impl App {
                                 ui.label(RichText::new(format!("Chat {} / {:?} · {} · {}", to.chat, to.topic, job.settings.namespace,
                                     if is_flac(file) { format!("FLAC + {} kbps MP3", job.settings.bitrate) } else { "MP3, no re-encoding".into() })).small().color(Color32::GRAY));
                             }
+                            Action::ConvertUpload { roots, to, recursive } => {
+                                ui.label(RichText::new(format!("Chat {} / {:?} · {} · original FLAC + {} kbps MP3",
+                                    to.chat, to.topic, if *recursive { "Recursive" } else { "Top level" }, job.settings.bitrate)).small().color(Color32::GRAY));
+                                ui.push_id(job.id, |ui| { ui.collapsing("Selected paths", |ui| { for p in roots { ui.label(p.display().to_string()); } }); });
+                            }
                             Action::FolderUpload { roots, to, recursive, music } => {
                                 ui.label(RichText::new(format!("Chat {} / {:?} · {} · {}", to.chat, to.topic,
                                     if *recursive { "Recursive" } else { "Top level" }, if *music { "Music auto" } else { "Originals" })).small().color(Color32::GRAY));
@@ -1320,6 +1374,18 @@ impl App {
                                 });
                             }
                             _ => {}
+                        }
+                        if !job.music_reports.is_empty() {
+                            let confirmed = job.music_reports.iter().filter(|r| r.confirmed).count();
+                            ui.push_id(("music-report", job.id), |ui| {
+                                ui.collapsing(format!("Music summary · {confirmed}/{} confirmed/saved", job.music_reports.len()), |ui| {
+                                    for report in &job.music_reports {
+                                        ui.label(RichText::new(format!("{} · {} · {} variant(s)",
+                                            if report.confirmed { "Confirmed/saved" } else { "Validated; not confirmed/saved" }, report.source, report.variants)).strong());
+                                        ui.label(&report.detail);
+                                    }
+                                });
+                            });
                         }
                         ui.separator();
                     }
@@ -1356,6 +1422,15 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.strong("Activity / DBG");
                     if ui.small_button("Copy").clicked() { ui.ctx().copy_text(self.log.clone()); }
+                    if ui.small_button("Copy music summary").clicked() {
+                        let mut report = String::new();
+                        for job in &self.state.jobs {
+                            for row in &job.music_reports {
+                                report.push_str(&format!("#{} · {} · {} · {} variant(s) · {}\n", job.id, row.source, row.detail, row.variants, if row.confirmed { "confirmed/saved" } else { "validated; not confirmed/saved" }));
+                            }
+                        }
+                        ui.ctx().copy_text(report);
+                    }
                     if ui.small_button("Clear").clicked() { self.log.clear(); }
                 });
                 egui::ScrollArea::vertical().id_salt("activity").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {

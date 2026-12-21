@@ -27,6 +27,11 @@ fn key(namespace: &str) -> String {
     namespace.trim().to_lowercase()
 }
 
+pub fn has_waiting_read(namespace: &str) -> bool {
+    GATE.get().and_then(|gate| gate.slots.lock().ok()
+        .map(|slots| slots.get(&key(namespace)).is_some_and(|s| s.waiting_reads > 0))).unwrap_or(false)
+}
+
 pub fn acquire(namespace: &str, read: bool, stop: &AtomicBool, waiting: impl FnOnce()) -> Result<Permit, String> {
     let gate = GATE.get_or_init(|| Arc::new(Gate::default())).clone();
     let key = key(namespace);

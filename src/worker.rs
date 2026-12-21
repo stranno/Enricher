@@ -27,6 +27,11 @@ pub enum Event {
     Batch { total: u64 },
     Progress { name: String, current: u64, total: u64 },
     Confirmed { name: String },
+    Encoding { name: String, current: u64, total: u64 },
+    EncodingDone,
+    ReadWaiting(bool),
+    MusicReport(MusicReport),
+    MusicConfirmed(String),
     Done(Result<Outcome, String>),
 }
 
@@ -100,7 +105,53 @@ pub(crate) fn log(tx: &Sender<Event>, ctx: &eframe::egui::Context, message: impl
 }
 
 pub(crate) fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
-    streamed_inner(c, tx, ctx, None, &mut |_| Ok(()))
+    streamed_inner(c, tx, ctx, None, &mut |_| Ok(()), None)
+}
+
+// FLAME's LAME-style progress table produces thousands of carriage-return rows.
+// CR and LF are both record delimiters: LAME frequently updates a single
+// console line with CR only, so BufRead::read_until(LF) would stall the UI.
+fn read_flame_line<R: BufRead>(reader: &mut R, out: &mut Vec<u8>) -> std::io::Result<usize> {
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() { return Ok(out.len()); }
+        let end = buf.iter().position(|b| *b == b'\r' || *b == b'\n');
+        let n = end.map_or(buf.len(), |i| i + 1);
+        out.extend_from_slice(&buf[..n]);
+        reader.consume(n);
+        if end.is_some() { return Ok(out.len()); }
+    }
+}
+fn strip_console_escapes(line: &str) -> String {
+    let mut chars = line.chars().peekable();
+    let mut clean = String::new();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() { if ('@'..='~').contains(&c) { break; } }
+        } else if c != '\u{8}' { clean.push(c); }
+    }
+    clean
+}
+fn flame_frame(line: &str) -> Option<(u64, u64)> {
+    let (left, _) = line.split_once('|')?;
+    let (current, rest) = left.trim().split_once('/')?;
+    let current = current.trim().parse::<u64>().ok()?;
+    let total = rest.split('(').next()?.trim().parse::<u64>().ok()?;
+    (total > 0 && current <= total).then_some((current, total))
+}
+fn flame_table_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty() || t.starts_with("Frame") || t.starts_with("kbps")
+        || (t.chars().any(|c| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c.is_whitespace() || ".:%[]*#-+|()".contains(c)))
+}
+pub(crate) fn streamed_flame(c: &mut Command, name: &str, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
+    let started = Instant::now();
+    let _ = tx.send(Event::Encoding { name: name.into(), current: 0, total: 0 });
+    let result = streamed_inner(c, tx, ctx, None, &mut |_| Ok(()), Some(name));
+    let _ = tx.send(Event::EncodingDone);
+    log(tx, ctx, format!("FLAME: {name} · {} · {:.2}s\n", if result.is_ok() { "completed" } else { "failed" }, started.elapsed().as_secs_f64()));
+    result
 }
 
 pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context,
@@ -111,7 +162,7 @@ pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &
     for (attempt, host) in hosts.iter().enumerate() {
         let mut command = with_clock(c, host)?;
         log(tx, ctx, format!("Transfer clock: {} (attempt {})\n", clock_label(host), attempt + 1));
-        match streamed_inner(&mut command, tx, ctx, Some(stop), ack) {
+        match streamed_inner(&mut command, tx, ctx, Some(stop), ack, None) {
             Err(e) if e.starts_with(CLOCK_INIT_ERROR) && attempt + 1 < hosts.len() => {
                 log(tx, ctx, "Clock setup failed before any confirmed transfer; switching clock source.\n");
                 retry_delay(stop, attempt)?;
@@ -126,7 +177,7 @@ pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &
 }
 
 fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context,
-    stop: Option<&AtomicBool>, ack: &mut dyn FnMut(&str) -> Result<(), String>) -> Result<(), String> {
+    stop: Option<&AtomicBool>, ack: &mut dyn FnMut(&str) -> Result<(), String>, flame: Option<&str>) -> Result<(), String> {
     let program = c.get_program().to_string_lossy().into_owned();
     log(tx, ctx, format!("\nRunning {program}\n"));
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -137,18 +188,36 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
     let (confirmed, confirmations) = mpsc::channel::<String>();
     let clock_failed = Arc::new(AtomicBool::new(false));
     let activity = Arc::new(AtomicBool::new(false));
-    fn pump<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, confirmed: Sender<String>, clock_failed: Arc<AtomicBool>, activity: Arc<AtomicBool>)
+    fn pump<R: Read + Send + 'static>(r: R, tx: Sender<Event>, ctx: eframe::egui::Context, confirmed: Sender<String>, clock_failed: Arc<AtomicBool>, activity: Arc<AtomicBool>, flame: Option<String>)
         -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let mut reader = std::io::BufReader::new(r);
             let mut bytes = Vec::new();
+            let mut last_percent = None;
             loop {
                 bytes.clear();
-                match reader.read_until(b'\n', &mut bytes) {
+                let read = if flame.is_some() { read_flame_line(&mut reader, &mut bytes) } else { reader.read_until(b'\n', &mut bytes) };
+                match read {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         let decoded = String::from_utf8_lossy(&bytes).replace('\r', "\n");
                         for line in decoded.lines() {
+                            if let Some(name) = &flame {
+                                let clean = strip_console_escapes(line);
+                                let line = clean.as_str();
+                                if let Some((current, total)) = flame_frame(line) {
+                                    let percent = current.saturating_mul(100) / total;
+                                    if last_percent != Some(percent) {
+                                        last_percent = Some(percent);
+                                        let _ = tx.send(Event::Encoding { name: name.clone(), current, total });
+                                        ctx.request_repaint();
+                                    }
+                                    continue;
+                                }
+                                if flame_table_line(line) { continue; }
+                                log(&tx, &ctx, format!("{line}\n"));
+                                continue;
+                            }
                             if line.contains("build client: create network clock:") {
                                 clock_failed.store(true, Ordering::Relaxed);
                             }
@@ -170,14 +239,14 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
                                 let _ = confirmed.send(name);
                             }
                         }
-                        log(&tx, &ctx, decoded);
+                        if flame.is_none() { log(&tx, &ctx, decoded); }
                     }
                 }
             }
         })
     }
-    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone());
-    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone());
+    let a = pump(child.stdout.take().ok_or("Missing stdout")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone(), flame.map(str::to_owned));
+    let b = pump(child.stderr.take().ok_or("Missing stderr")?, tx.clone(), ctx.clone(), confirmed.clone(), clock_failed.clone(), activity.clone(), flame.map(str::to_owned));
     drop(confirmed);
     let mut ack_error = None;
     let mut interrupted = false;
@@ -240,58 +309,8 @@ pub(crate) fn csv_path(path: &Path) -> OsString {
     } else { path.as_os_str().to_owned() }
 }
 
-fn convert(s: &Settings, file: &Path, folder: &Path, tx: &Sender<Event>, ctx: &eframe::egui::Context)
-    -> Result<String, String>
-{
-    ensure_file(file)?;
-    if !file.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("flac")) {
-        return Err("This first conversion profile accepts FLAC sources only.".into());
-    }
-    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
-    let stem = file.file_stem().ok_or("Missing file stem")?;
-    // set_extension would replace a dotted song title, so append the extension instead.
-    let mut name = stem.to_os_string();
-    name.push(".mp3");
-    let final_path = folder.join(name);
-    if final_path.exists() { return Err(format!("Output exists; not overwritten: {}", final_path.display())); }
-    let meta = probe(s, file)?;
-    let audio = meta["streams"].as_array().and_then(|a| a.iter().find(|x| x["codec_type"] == "audio"))
-        .ok_or("No audio stream")?;
-    let rate = audio["sample_rate"].as_str().and_then(|r| r.parse::<u32>().ok()).unwrap_or(44100);
-    let sample_rate = if rate % 44100 == 0 { 44100 } else { 48000 };
-    let channels = if audio["channels"].as_u64() == Some(1) { "1" } else { "2" };
-    let art = meta["streams"].as_array().is_some_and(|a| a.iter().any(|x| x["codec_type"] == "video" && x["disposition"]["attached_pic"] == 1));
-    let temp = tempfile::tempdir_in(folder).map_err(|e| e.to_string())?;
-    let wav = temp.path().join("decoded.wav");
-    let raw = temp.path().join("encoded.mp3");
-    let mut ff = exe(&s.ffmpeg)?;
-    ff.args(["-nostdin", "-v", "warning", "-n", "-i"]).arg(file)
-        .args(["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", &sample_rate.to_string(), "-ac", channels]).arg(&wav);
-    streamed(&mut ff, tx, ctx)?;
-    let mut flame = exe(&s.flame)?;
-    flame.args(["--cbr", "-b", &s.bitrate.to_string()]).arg(&wav).arg(&raw);
-    streamed(&mut flame, tx, ctx)?;
-    // Only the private staging file is overwritten; source and existing user outputs are untouched.
-    let staged = tempfile::Builder::new().prefix(".enricher-").suffix(".mp3").tempfile_in(folder)
-        .map_err(|e| e.to_string())?;
-    let mut tag = exe(&s.ffmpeg)?;
-    tag.args(["-nostdin", "-v", "warning", "-y", "-i"]).arg(&raw).arg("-i").arg(file)
-        .args(["-map", "0:a:0", "-map_metadata", "1", "-c:a", "copy", "-id3v2_version", "3"]);
-    if art {
-        // Use the first attached artwork, not an actual video stream.
-        if let Some(index) = meta["streams"].as_array().and_then(|a| a.iter().find(|x| x["codec_type"] == "video" && x["disposition"]["attached_pic"] == 1)).and_then(|x| x["index"].as_i64()) {
-            tag.arg("-map").arg(format!("1:{index}")).args(["-c:v", "mjpeg", "-disposition:v", "attached_pic"]);
-        }
-    }
-    tag.arg(staged.path());
-    streamed(&mut tag, tx, ctx)?;
-    let result = probe(s, staged.path())?;
-    if !result["streams"].as_array().is_some_and(|a| a.iter().any(|v| v["codec_name"] == "mp3")) {
-        return Err("Output validation failed: no MP3 stream".into());
-    }
-    // Close the staging file and install without replacing an existing target.
-    staged.persist_noclobber(&final_path).map_err(|e| format!("Cannot install MP3: {}", e.error))?;
-    Ok(format!("Created {}", final_path.display()))
+fn convert(s: &Settings, file: &Path, folder: &Path, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<String, String> {
+    crate::music::export_mp3(s, file, folder, tx, ctx)
 }
 
 fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: &AtomicBool) -> Result<Outcome, String> {
@@ -350,7 +369,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                 return Err("Destination topic has not been confirmed. Create it before sending anything.".into());
             }
             let detail = match &j.action {
-                Action::Upload { .. } | Action::MusicUpload { .. } | Action::FolderUpload { .. } => {
+                Action::Upload { .. } | Action::MusicUpload { .. } | Action::ConvertUpload { .. } | Action::FolderUpload { .. } => {
                     crate::upload::run(&j, tx, ctx, cancel)?
                 }
                 Action::FolderTopics { root, to, recursive } => {
@@ -365,6 +384,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                     "Folder-to-topic upload completed (original files)".into()
                 }
                 Action::Enrich { file, folder } => crate::music::export(s, file, folder, tx, ctx)?,
+                Action::EnrichInPlace { file } => crate::music::enrich_in_place(s, file, tx, ctx)?,
                 Action::Download { export, folder, .. } => {
                     if export.messages.is_empty() { return Err("Empty download".into()); }
                     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
@@ -587,7 +607,12 @@ fn connection_error(error: &str) -> String {
 fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
     cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String>
 {
-    let _permit = crate::session::acquire(&s.namespace, true, cancel, || log(tx, ctx, "Query queued: waiting for current TDL batch (same session)…\n"))?;
+    let _permit = crate::session::acquire(&s.namespace, true, cancel, || {
+        let _ = tx.send(Event::ReadWaiting(true));
+        log(tx, ctx, "Query queued: waiting for current TDL batch (same session)…\n");
+    })?;
+    let _ = tx.send(Event::ReadWaiting(false));
+    ctx.request_repaint();
     let hosts = clock_hosts(s);
     for (attempt, host) in hosts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) { return Err("Read-only query cancelled".into()); }
@@ -682,6 +707,24 @@ pub(crate) fn upload_batches(files: &[PathBuf]) -> Vec<&[PathBuf]> {
     }
     if start < files.len() { result.push(&files[start..]); }
     result
+}
+
+#[cfg(test)]
+mod flame_progress_tests {
+    use super::*;
+    #[test]
+    fn carriage_return_and_ansi_progress() {
+        let mut input = std::io::BufReader::new(&b"  100/500 (20%)| 0:00\r\x1b[A  500/500(100%)| done\nwarning: encoder message"[..]);
+        let mut bytes = vec![];
+        read_flame_line(&mut input, &mut bytes).unwrap();
+        assert_eq!(flame_frame(&String::from_utf8_lossy(&bytes)), Some((100, 500)));
+        bytes.clear();
+        read_flame_line(&mut input, &mut bytes).unwrap();
+        assert_eq!(flame_frame(&strip_console_escapes(&String::from_utf8_lossy(&bytes))), Some((500, 500)));
+        bytes.clear();
+        read_flame_line(&mut input, &mut bytes).unwrap();
+        assert!(!flame_table_line(&String::from_utf8_lossy(&bytes)));
+    }
 }
 
 #[cfg(test)]

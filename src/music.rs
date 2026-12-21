@@ -1,5 +1,5 @@
-use crate::model::{filename, is_flac, is_music, Settings};
-use crate::worker::{exe, log, probe, streamed, Event};
+use crate::model::{filename, is_flac, is_music, MusicReport, Settings};
+use crate::worker::{exe, log, probe, streamed, streamed_flame, Event};
 use eframe::egui;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Sender, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const USER_AGENT: &str = "Enricher/0.1.2 (https://github.com/stranno/Enricher)";
+const USER_AGENT: &str = concat!("Enricher/", env!("CARGO_PKG_VERSION"), " (https://github.com/stranno/Enricher)");
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 const MAX_ART: u64 = 8 * 1024 * 1024;
 type Tags = BTreeMap<String, String>;
@@ -113,6 +113,10 @@ fn recording_id(file: &Path, tags: &Tags) -> Result<String, String> {
             return Ok(id.to_ascii_lowercase());
         }
     }
+    file_digest(file)
+}
+
+fn file_digest(file: &Path) -> Result<String, String> {
     let mut input = BufReader::new(fs::File::open(file).map_err(|e| e.to_string())?);
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
@@ -125,7 +129,18 @@ fn recording_id(file: &Path, tags: &Tags) -> Result<String, String> {
 }
 
 static PROVIDER_COOLDOWN: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+static JSON_CACHE: OnceLock<Mutex<BTreeMap<String, (Instant, Vec<u8>)>>> = OnceLock::new();
 static COVER_CACHE: OnceLock<Mutex<BTreeMap<String, Option<Vec<u8>>>>> = OnceLock::new();
+
+fn provider_ready(host: &str) -> Result<(), String> {
+    let cooldown = PROVIDER_COOLDOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Some(until) = cooldown.lock().ok().and_then(|v| v.get(host).copied()) {
+        if until > Instant::now() {
+            return Err(format!("Provider cooldown active; retry in ~{}s", until.saturating_duration_since(Instant::now()).as_secs() + 1));
+        }
+    }
+    Ok(())
+}
 
 struct Providers { agent: ureq::Agent }
 impl Providers {
@@ -139,9 +154,7 @@ impl Providers {
     fn bytes(&self, url: &str, args: &[(&str, &str)], max: u64) -> Result<Option<Vec<u8>>, String> {
         let host = url.split('/').nth(2).unwrap_or("").to_owned();
         let cooldown = PROVIDER_COOLDOWN.get_or_init(|| Mutex::new(BTreeMap::new()));
-        if cooldown.lock().ok().and_then(|v| v.get(&host).copied()).is_some_and(|until| until > Instant::now()) {
-            return Err("Provider cooldown active; skipping request".into());
-        }
+        provider_ready(&host)?;
         let mut req = self.agent.get(url);
         for (k, v) in args { req = req.query(k, v); }
         let response = match req.call() {
@@ -162,15 +175,33 @@ impl Providers {
         Ok(Some(result))
     }
     fn json(&self, url: &str, args: &[(&str, &str)]) -> Result<Option<Value>, String> {
-        self.bytes(url, args, MAX_JSON)?.map(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())).transpose()
+        // Cache successful responses for identical queries only. Consumers still
+        // apply their own exact title/artist/duration/album validation.
+        let key = serde_json::to_string(&(url, args)).map_err(|e| e.to_string())?;
+        let cache = JSON_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(data) = cache.lock().ok().and_then(|m| m.get(&key)
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(600)).map(|(_, data)| data.clone())) {
+            return serde_json::from_slice(&data).map(Some).map_err(|e| e.to_string());
+        }
+        let host = url.split('/').nth(2).unwrap_or("");
+        provider_ready(host)?;
+        std::thread::sleep(Duration::from_millis(if host == "musicbrainz.org" { 1150 } else { 350 }));
+        let Some(data) = self.bytes(url, args, MAX_JSON)? else { return Ok(None); };
+        let parsed: Value = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+        if let Ok(mut map) = cache.lock() {
+            map.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+            let used: usize = map.values().map(|(_, value)| value.len()).sum();
+            if map.len() >= 24 || used + data.len() > 8 * 1024 * 1024 { map.clear(); }
+            map.insert(key, (Instant::now(), data));
+        }
+        Ok(Some(parsed))
     }
     fn metadata(&self, tags: &mut Tags, secs: f64, allow_tags: bool) -> Result<(), String> {
         let title = tag(tags, "title").ok_or("Missing title")?.to_owned();
         let artist = tag(tags, "artist").ok_or("Missing artist")?.to_owned();
         let quote = |x: &str| x.replace('\\', "\\\\").replace('"', "\\\"");
         let query = format!("recording:\"{}\" AND artist:\"{}\"", quote(&title), quote(&artist));
-        // MusicBrainz's public service permits at most one request per second per client.
-        std::thread::sleep(Duration::from_millis(1150));
+        // Uncached MusicBrainz requests are paced in Providers::json.
         let result = self.json("https://musicbrainz.org/ws/2/recording/", &[("query", &query), ("fmt", "json"), ("limit", "25")])?
             .ok_or("No MusicBrainz results")?;
         let rows = result["recordings"].as_array().ok_or("No MusicBrainz recordings")?;
@@ -225,7 +256,6 @@ impl Providers {
         }
         if allow_tags && tag(tags, "genre").is_none() {
             if let Some(id) = nonempty(&chosen["id"]).filter(|id| valid_mbid(id)) {
-                std::thread::sleep(Duration::from_millis(1150));
                 if let Ok(Some(recording)) = self.json(&format!("https://musicbrainz.org/ws/2/recording/{id}"), &[("inc", "genres"), ("fmt", "json")]) {
                     if let Some(g) = recording["genres"].as_array().and_then(|v| v.iter().filter(|g| g["count"].as_i64().unwrap_or(0) > 0)
                         .max_by_key(|g| g["count"].as_i64().unwrap_or(0))).and_then(|v| nonempty(&v["name"])) {
@@ -251,7 +281,6 @@ impl Providers {
         };
         let mut plain = None;
         if !album.is_empty() {
-            std::thread::sleep(Duration::from_millis(350));
             if let Some(v) = self.json("https://lrclib.net/api/get", &[("track_name", &title), ("artist_name", &artist), ("album_name", &album), ("duration", &dur)])? {
                 if matches(&v) {
                     if let Some(lyrics) = nonempty(&v["syncedLyrics"]).filter(|l| l.len() <= 256 * 1024) {
@@ -263,7 +292,6 @@ impl Providers {
             }
         }
         // Search is the fallback when the precise signature has no synced result or album is unknown.
-        std::thread::sleep(Duration::from_millis(350));
         let mut args = vec![("track_name", title.as_str()), ("artist_name", artist.as_str())];
         if !album.is_empty() { args.push(("album_name", &album)); }
         if let Some(v) = self.json("https://lrclib.net/api/search", &args)? {
@@ -447,13 +475,72 @@ fn validate(s: &Settings, input_meta: &Value, out: &Path, expected_codec: &str, 
     Ok(())
 }
 
+fn encode_mp3(s: &Settings, file: &Path, scratch: &Path, source_meta: &Value, tx: &Sender<Event>, ctx: &egui::Context) -> Result<PathBuf, String> {
+    let wav = scratch.join("decoded.wav");
+    let raw = scratch.join("encoded.mp3");
+    let audio = audio_stream(source_meta)?;
+    let rate = audio["sample_rate"].as_str().and_then(|r| r.parse::<u32>().ok()).unwrap_or(44100);
+    let sample_rate = if rate % 44100 == 0 { 44100 } else { 48000 };
+    let channels = if audio["channels"].as_u64() == Some(1) { "1" } else { "2" };
+    let mut ff = exe(&s.ffmpeg)?;
+    ff.args(["-nostdin", "-v", "warning", "-n", "-i"]).arg(file)
+        .args(["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", &sample_rate.to_string(), "-ac", channels]).arg(&wav);
+    streamed(&mut ff, tx, ctx)?;
+    let mut flame = exe(&s.flame)?;
+    flame.args(["--nohist", "--disptime", "0.25", "--cbr", "-b", &s.bitrate.to_string()]).arg(&wav).arg(&raw);
+    streamed_flame(&mut flame, &filename(file), tx, ctx)?;
+    let _ = fs::remove_file(&wav);
+    Ok(raw)
+}
+fn clear_gain(tags: &mut Tags) {
+    for key in ["replaygain_track_gain", "replaygain_track_peak", "replaygain_album_gain", "replaygain_album_peak"] {
+        tags.remove(key);
+    }
+}
+fn gain_description(tags: &Tags) -> String {
+    match (tag(tags, "replaygain_track_gain"), tag(tags, "replaygain_track_peak")) {
+        (Some(gain), Some(peak)) => format!("{gain}, peak {peak}"),
+        _ => "no track gain/peak".into(),
+    }
+}
+fn report(file: &Path, detail: String, variants: usize, tx: &Sender<Event>, ctx: &egui::Context) {
+    let detail = detail.chars().take(4000).collect::<String>();
+    log(tx, ctx, format!("Music summary: {} · {detail} · {variants} validated variant(s)\n", filename(file)));
+    let _ = tx.send(Event::MusicReport(MusicReport { source: file.to_string_lossy().into_owned(), detail, variants, confirmed: false }));
+    ctx.request_repaint();
+}
+fn confirmed(file: &Path, tx: &Sender<Event>, ctx: &egui::Context) {
+    let _ = tx.send(Event::MusicConfirmed(file.to_string_lossy().into_owned()));
+    ctx.request_repaint();
+}
+fn companion_name(file: &Path) -> Result<std::ffi::OsString, String> {
+    let mut name = file.file_stem().ok_or("Missing file stem")?.to_os_string();
+    name.push(".mp3");
+    Ok(name)
+}
+fn check_absent(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(format!("Output already exists; no files overwritten: {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("Cannot check {}: {e}", path.display())),
+    }
+}
+fn targets(file: &Path, folder: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = vec![folder.join(file.file_name().ok_or("Missing filename")?)];
+    if is_flac(file) { out.push(folder.join(companion_name(file)?)); }
+    Ok(out)
+}
+
 pub fn prepare(s: &Settings, file: &Path, dir: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<Vec<PathBuf>, String> {
     if !is_music(file) { return Err("Music profile currently supports FLAC and MP3; other formats are uploaded unchanged.".into()); }
     if !file.is_file() { return Err(format!("Missing: {}", file.display())); }
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let stem = file.file_stem().ok_or("Missing file stem")?;
+    for target in targets(file, dir)? { check_absent(&target)?; }
     let source_meta = probe(s, file)?;
     let mut tags = read_tags(&source_meta);
+    let mut metadata_status = "embedded tags / online lookup not needed or disabled".to_owned();
+    let mut lyrics_status = if has_lyrics(&tags) { "embedded".to_owned() } else { "not available / lookup disabled".to_owned() };
+    let mut artwork_status = "not available / lookup disabled".to_owned();
     let source_codec = audio_stream(&source_meta)?["codec_name"].as_str().ok_or("Missing source codec")?;
     if (is_flac(file) && source_codec != "flac") || (!is_flac(file) && source_codec != "mp3") {
         return Err("Extension does not match the detected codec".into());
@@ -463,6 +550,7 @@ pub fn prepare(s: &Settings, file: &Path, dir: &Path, tx: &Sender<Event>, ctx: &
     let intermediates = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
     let scratch = intermediates.path();
     let existing_art = art_index(&source_meta);
+    if existing_art.is_some() { artwork_status = "embedded".into(); }
     let mut downloaded = None;
     title_from_filename(file, &mut tags);
     let id = recording_id(file, &tags)?;
@@ -474,96 +562,204 @@ pub fn prepare(s: &Settings, file: &Path, dir: &Path, tx: &Sender<Event>, ctx: &
         let missing_cover_id = tag(&tags, "musicbrainz_albumid").is_none() && tag(&tags, "musicbrainz_releasegroupid").is_none();
         if (s.online_tags && missing_metadata) || (s.online_art && existing_art.is_none() && missing_cover_id) {
             match providers.metadata(&mut tags, secs, s.online_tags) {
-                Ok(()) => log(tx, ctx, "MusicBrainz: exact recording found\n"),
-                Err(e) => log(tx, ctx, format!("MusicBrainz skipped: {e}\n")),
+                Ok(()) => { metadata_status = "MusicBrainz exact recording".into(); log(tx, ctx, "MusicBrainz: exact recording found\n"); },
+                Err(e) => { metadata_status = format!("existing tags retained; MusicBrainz: {e}"); log(tx, ctx, format!("MusicBrainz skipped: {e}\n")); },
             }
         }
         if s.online_lyrics && !has_lyrics(&tags) {
             match providers.lyrics(&mut tags, secs) {
-                Ok(true) => log(tx, ctx, "LRCLIB: matched lyrics\n"),
-                Ok(false) => log(tx, ctx, "LRCLIB: no exact lyrics match\n"),
-                Err(e) => log(tx, ctx, format!("LRCLIB skipped: {e}\n")),
+                Ok(true) => { lyrics_status = "LRCLIB match".into(); log(tx, ctx, "LRCLIB: matched lyrics\n"); },
+                Ok(false) => { lyrics_status = "LRCLIB no exact match".into(); log(tx, ctx, "LRCLIB: no exact lyrics match\n"); },
+                Err(e) => { lyrics_status = format!("LRCLIB: {e}"); log(tx, ctx, format!("LRCLIB skipped: {e}\n")); },
             }
         }
     }
     if has_lyrics(&tags) { log(tx, ctx, "Lyrics: existing or matched text retained\n"); }
     if s.online_art && existing_art.is_none() {
         match providers.cover(&tags, scratch) {
-            Ok(Some(path)) => { downloaded = Some(path); log(tx, ctx, "Cover Art Archive: artwork found\n"); }
-            Ok(None) => log(tx, ctx, "Cover Art Archive: no confirmed cover\n"),
-            Err(e) => log(tx, ctx, format!("Artwork skipped: {e}\n")),
+            Ok(Some(path)) => { downloaded = Some(path); artwork_status = "Cover Art Archive".into(); log(tx, ctx, "Cover Art Archive: artwork found\n"); }
+            Ok(None) => { artwork_status = "no confirmed cover".into(); log(tx, ctx, "Cover Art Archive: no confirmed cover\n"); },
+            Err(e) => { artwork_status = format!("CAA: {e}"); log(tx, ctx, format!("Artwork skipped: {e}\n")); },
         }
     }
+    let mut gain_status = "scan disabled".to_owned();
     if s.replay_gain {
         // Scan only; the original samples are not normalized or re-encoded.
-        if let Err(e) = replay_gain(s, file, &mut tags, tx, ctx) {
-            log(tx, ctx, format!("ReplayGain unavailable (original tags retained): {e}\n"));
+        match replay_gain(s, file, &mut tags, tx, ctx) {
+            Ok(()) => gain_status = "calculated".into(),
+            Err(e) => { gain_status = format!("scan failed: {e}"); log(tx, ctx, format!("ReplayGain unavailable (original tags retained): {e}\n")); }
         }
     }
 
     // Write a TAGGED COPY in the private job staging directory: original user file is untouched.
-    let primary = dir.join(filename(file));
+    let primary = dir.join(file.file_name().ok_or("Missing source filename")?);
     copy_tagged(s, file, file, existing_art, downloaded.as_deref(), &tags, &primary, scratch, tx, ctx)?;
     let art = existing_art.is_some() || downloaded.is_some();
     validate(s, &source_meta, &primary, source_codec, art, &tags)?;
     let mut outputs = vec![primary];
+    let mut mp3_status = String::new();
     if is_flac(file) {
-        let wav = scratch.join("decoded.wav");
-        let raw = scratch.join("encoded.mp3");
-        let audio = audio_stream(&source_meta)?;
-        let rate = audio["sample_rate"].as_str().and_then(|r| r.parse::<u32>().ok()).unwrap_or(44100);
-        let sample_rate = if rate % 44100 == 0 { 44100 } else { 48000 };
-        let channels = if audio["channels"].as_u64() == Some(1) { "1" } else { "2" };
-        let mut ff = exe(&s.ffmpeg)?;
-        ff.args(["-nostdin", "-v", "warning", "-n", "-i"]).arg(file)
-            .args(["-map", "0:a:0", "-vn", "-c:a", "pcm_s16le", "-ar", &sample_rate.to_string(), "-ac", channels]).arg(&wav);
-        streamed(&mut ff, tx, ctx)?;
-        let mut flame = exe(&s.flame)?;
-        flame.args(["--cbr", "-b", &s.bitrate.to_string()]).arg(&wav).arg(&raw);
-        streamed(&mut flame, tx, ctx)?;
-        let _ = fs::remove_file(&wav);
+        let raw = encode_mp3(s, file, scratch, &source_meta, tx, ctx)?;
         // ReplayGain/peak of the newly compressed audio must not inherit stale FLAC peak values.
         let mut mp3_tags = tags.clone();
-        for key in ["replaygain_track_gain", "replaygain_track_peak", "replaygain_album_gain", "replaygain_album_peak"] {
-            mp3_tags.remove(key);
-        }
+        clear_gain(&mut mp3_tags);
+        let mut mp3_gain_status = "scan disabled".to_owned();
         if s.replay_gain {
-            if let Err(e) = replay_gain(s, &raw, &mut mp3_tags, tx, ctx) {
-                log(tx, ctx, format!("MP3 ReplayGain unavailable: {e}\n"));
+            match replay_gain(s, &raw, &mut mp3_tags, tx, ctx) {
+                Ok(()) => mp3_gain_status = "calculated".into(),
+                Err(e) => { mp3_gain_status = format!("scan failed: {e}"); log(tx, ctx, format!("MP3 ReplayGain unavailable: {e}\n")); }
             }
         }
-        let mut mp3 = stem.to_os_string();
-        mp3.push(".mp3");
-        let mp3 = dir.join(mp3);
+        let mp3 = dir.join(companion_name(file)?);
         copy_tagged(s, &raw, file, existing_art, downloaded.as_deref(), &mp3_tags, &mp3, scratch, tx, ctx)?;
         validate(s, &source_meta, &mp3, "mp3", art, &mp3_tags)?;
+        mp3_status = format!(" · FLAME {} kbps, MP3 RG: {mp3_gain_status}, {}", s.bitrate, gain_description(&mp3_tags));
         outputs.push(mp3);
     }
-    log(tx, ctx, format!("Validated {} music variant(s); originals unchanged.\n", outputs.len()));
+    report(file, format!("Metadata: {metadata_status} · Lyrics: {lyrics_status} · Art: {artwork_status} · {} RG: {gain_status}, {}{mp3_status}",
+        source_codec.to_uppercase(), gain_description(&tags)), outputs.len(), tx, ctx);
     Ok(outputs)
 }
 
+// Convert-only keeps the original lossless file byte-for-byte; only the MP3
+// is written through FFmpeg. Staging owns both variants, not the user's source.
+fn convert_variant(s: &Settings, file: &Path, output: &Path, scratch: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<(), String> {
+    if !is_flac(file) { return Err("Conversion requires FLAC".into()); }
+    let meta = probe(s, file)?;
+    if audio_stream(&meta)?["codec_name"].as_str() != Some("flac") || meta["streams"].as_array().map(|list| list.iter().filter(|x| x["codec_type"] == "audio").count()) != Some(1) {
+        return Err("Conversion requires exactly one FLAC audio stream".into());
+    }
+    let raw = encode_mp3(s, file, scratch, &meta, tx, ctx)?;
+    let mut tags = read_tags(&meta);
+    let art = art_index(&meta);
+    clear_gain(&mut tags);
+    copy_tagged(s, &raw, file, art, None, &tags, output, scratch, tx, ctx)?;
+    validate(s, &meta, output, "mp3", art.is_some(), &tags)?;
+    Ok(())
+}
+pub fn prepare_conversion_pair(s: &Settings, file: &Path, dir: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<Vec<PathBuf>, String> {
+    if !is_flac(file) { return Err("Conversion pair requires FLAC".into()); }
+    let outputs = targets(file, dir)?;
+    for target in &outputs { check_absent(target)?; }
+    let scratch = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+    convert_variant(s, file, &outputs[1], scratch.path(), tx, ctx)?;
+    fs::copy(file, &outputs[0]).map_err(|e| e.to_string())?;
+    if file_digest(file)? != file_digest(&outputs[0])? { return Err("Lossless staging copy does not match the source".into()); }
+    report(file, format!("Convert only · original FLAC unchanged · FLAME {} kbps · original tags/artwork copied to MP3; stale ReplayGain removed from MP3 · no provider queries", s.bitrate), 2, tx, ctx);
+    Ok(outputs)
+}
+pub fn export_mp3(s: &Settings, file: &Path, folder: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<String, String> {
+    fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let name = companion_name(file)?;
+    let output = folder.join(&name);
+    check_absent(&output)?;
+    let stage = tempfile::tempdir_in(folder).map_err(|e| e.to_string())?;
+    let mp3 = stage.path().join(&name);
+    let scratch = tempfile::tempdir_in(stage.path()).map_err(|e| e.to_string())?;
+    convert_variant(s, file, &mp3, scratch.path(), tx, ctx)?;
+    report(file, format!("Convert only · FLAME {} kbps · original tags/artwork copied; stale ReplayGain removed · no provider queries", s.bitrate), 1, tx, ctx);
+    staged_copy(&mp3, folder)?.persist_noclobber(&output).map_err(|e| format!("Cannot publish {}: {}", output.display(), e.error))?;
+    confirmed(file, tx, ctx);
+    Ok(format!("Created {}", output.display()))
+}
+
+
+fn staged_copy(source: &Path, folder: &Path) -> Result<tempfile::NamedTempFile, String> {
+    let mut from = fs::File::open(source).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
+    std::io::copy(&mut from, &mut temp).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    Ok(temp)
+}
 pub fn export(s: &Settings, source: &Path, folder: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<String, String> {
     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let targets = targets(source, folder)?;
+    // Reject every collision before network requests, scans or encoding.
+    for target in &targets { check_absent(target)?; }
     let stage = tempfile::tempdir_in(folder).map_err(|e| e.to_string())?;
     let outputs = prepare(s, source, stage.path(), tx, ctx)?;
-    let targets: Vec<_> = outputs.iter().map(|p| folder.join(filename(p))).collect();
-    if let Some(target) = targets.iter().find(|p| p.exists()) {
-        return Err(format!("Output already exists; no files overwritten: {}", target.display()));
+    for target in &targets { check_absent(target)?; }
+    // Stage all outputs before publishing any. Never overwrite another local file.
+    let copies = outputs.iter().map(|p| staged_copy(p, folder)).collect::<Result<Vec<_>, _>>()?;
+    for (temp, target) in copies.into_iter().zip(&targets) {
+        temp.persist_noclobber(target).map_err(|e| format!("Cannot publish {}: {}. Check any outputs already created.", target.display(), e.error))?;
     }
-    for (source, target) in outputs.iter().zip(&targets) {
-        let mut from = fs::File::open(source).map_err(|e| e.to_string())?;
-        let mut temp = tempfile::NamedTempFile::new_in(folder).map_err(|e| e.to_string())?;
-        std::io::copy(&mut from, &mut temp).map_err(|e| e.to_string())?;
-        temp.as_file().sync_all().map_err(|e| e.to_string())?;
-        temp.persist_noclobber(target).map_err(|e| e.error.to_string())?;
-    }
+    confirmed(source, tx, ctx);
     Ok(format!("Created {} enriched file(s) in {}", targets.len(), folder.display()))
+}
+
+pub fn enrich_in_place(s: &Settings, source: &Path, tx: &Sender<Event>, ctx: &egui::Context) -> Result<String, String> {
+    let meta = fs::symlink_metadata(source).map_err(|e| e.to_string())?;
+    if !meta.file_type().is_file() { return Err("In-place enrichment requires a regular file, not a link".into()); }
+    let folder = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let targets = targets(source, folder)?;
+    let mut backup_name = source.as_os_str().to_os_string();
+    backup_name.push(".enricher-backup");
+    let backup = PathBuf::from(backup_name);
+    check_absent(&backup)?;
+    for target in targets.iter().skip(1) { check_absent(target)?; }
+    let digest = file_digest(source)?;
+    let original_meta = probe(s, source)?;
+    let streams = original_meta["streams"].as_array().ok_or("Missing source streams")?;
+    if streams.iter().any(|st| st["codec_type"] != "audio" && (st["codec_type"] != "video" || st["disposition"]["attached_pic"] != 1))
+        || streams.iter().filter(|st| st["disposition"]["attached_pic"] == 1).count() > 1 {
+        return Err("In-place enrichment would risk losing an extra stream/artwork; use Enrich copies locally instead".into());
+    }
+    let stage = tempfile::tempdir_in(folder).map_err(|e| e.to_string())?;
+    let outputs = prepare(s, source, stage.path(), tx, ctx)?;
+    let actual = read_tags(&probe(s, &outputs[0])?);
+    let normalize = |v: &str| v.replace("\r\n", "\n").replace('\r', "\n").trim().to_owned();
+    for (key, value) in read_tags(&original_meta) {
+        if ["encoder", "replay_recording_id", "replaygain_track_gain", "replaygain_track_peak"].contains(&key.as_str()) { continue; }
+        if !value.trim().is_empty() && tag(&actual, &key).is_none_or(|out| normalize(out) != normalize(&value)) {
+            return Err(format!("In-place enrichment would alter original tag {key}; source was not replaced. Use Enrich copies locally instead."));
+        }
+    }
+    if file_digest(source)? != digest { return Err("Original changed during enrichment; nothing replaced".into()); }
+    let mut copies = outputs.iter().map(|p| staged_copy(p, folder)).collect::<Result<Vec<_>, _>>()?.into_iter();
+    let primary = copies.next().ok_or("Missing validated primary output")?;
+    fs::set_permissions(primary.path(), meta.permissions()).map_err(|e| e.to_string())?;
+    let original_copy = staged_copy(source, folder)?;
+    if file_digest(original_copy.path())? != digest { return Err("Original changed during backup; nothing replaced".into()); }
+    // A named durable backup is published before any replacement. Do not remove
+    // it after a failed publish or if the original changed concurrently.
+    original_copy.persist_noclobber(&backup).map_err(|e| format!("Cannot reserve backup {}: {}", backup.display(), e.error))?;
+    let recovery = || format!("Original backup retained at {}", backup.display());
+    for (temp, target) in copies.zip(targets.iter().skip(1)) {
+        temp.persist_noclobber(target).map_err(|e| format!("Cannot publish {}: {}. {}", target.display(), e.error, recovery()))?;
+    }
+    if file_digest(source).ok().as_deref() != Some(digest.as_str()) { return Err(format!("Original changed; it was not replaced. {}", recovery())); }
+    primary.persist(source).map_err(|e| format!("Cannot replace original: {}. {}", e.error, recovery()))?;
+    if let Err(e) = fs::remove_file(&backup) { log(tx, ctx, format!("Could not remove recovery copy: {} ({e})\n", backup.display())); }
+    confirmed(source, tx, ctx);
+    Ok(format!("Original safely replaced with validated enriched copy; {} variant(s) saved in {}", targets.len(), folder.display()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_output_precheck_rejects_both_existing_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = targets(Path::new("Track.01.FLAC"), dir.path()).unwrap();
+        assert_eq!(paths[0].file_name().unwrap(), "Track.01.FLAC");
+        assert_eq!(paths[1].file_name().unwrap(), "Track.01.mp3");
+        fs::write(&paths[1], b"existing").unwrap();
+        assert!(check_absent(&paths[0]).is_ok());
+        assert!(check_absent(&paths[1]).is_err());
+        let s = Settings::default();
+        let (tx, _) = std::sync::mpsc::channel();
+        let result = export(&s, Path::new("Track.01.FLAC"), dir.path(), &tx, &egui::Context::default());
+        assert!(result.unwrap_err().contains("already exists"));
+        assert_eq!(fs::read(&paths[1]).unwrap(), b"existing");
+    }
+    #[test]
+    fn converted_gain_tags_removed_without_touching_other_metadata() {
+        let mut tags = Tags::from([("title".into(), "Song".into()), ("replaygain_track_gain".into(), "-3 dB".into()), ("replaygain_album_peak".into(), "0.9".into())]);
+        clear_gain(&mut tags);
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tag(&tags, "title"), Some("Song"));
+    }
     #[test]
     fn replaygain_parse() {
         assert_eq!(rg_values("[Parsed] track_gain = -6.31 dB\n[Parsed] track_peak = 0.812345\n"),

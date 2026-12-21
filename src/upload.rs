@@ -26,7 +26,7 @@ impl Stamp {
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-struct Source { path: PathBuf, stamp: Stamp, music: bool }
+struct Source { path: PathBuf, stamp: Stamp, music: bool, #[serde(default)] convert_only: bool }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Artifact { path: PathBuf, stamp: Stamp }
 #[derive(Debug, Serialize, Deserialize)]
@@ -108,7 +108,7 @@ fn pause(stop: &AtomicBool) -> Result<(), String> {
 }
 pub fn run(job: &Job, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<String, String> {
     let to = match &job.action {
-        Action::Upload { to, .. } | Action::MusicUpload { to, .. } | Action::FolderUpload { to, .. } => to,
+        Action::Upload { to, .. } | Action::MusicUpload { to, .. } | Action::ConvertUpload { to, .. } | Action::FolderUpload { to, .. } => to,
         _ => return Err("Not an upload job".into()),
     };
     let dir = root(job.id);
@@ -121,9 +121,11 @@ pub fn run(job: &Job, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool
         plan
     } else {
         pause(stop)?;
+        let convert_only = matches!(&job.action, Action::ConvertUpload { .. });
         let (files, music) = match &job.action {
             Action::Upload { files, .. } => (files.clone(), false),
             Action::MusicUpload { file, .. } => (vec![file.clone()], true),
+            Action::ConvertUpload { roots, recursive, .. } => (worker::collect_files(roots, *recursive)?, true),
             Action::FolderUpload { roots, recursive, music, .. } => (worker::collect_files(roots, *recursive)?, *music),
             _ => unreachable!(),
         };
@@ -132,7 +134,7 @@ pub fn run(job: &Job, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool
         let mut sources = Vec::with_capacity(files.len());
         for path in files {
             let stamp = Stamp::read(&path)?;
-            sources.push(Source { music: music && is_music(&path), stamp, path });
+            sources.push(Source { music: music && (if convert_only { is_flac(&path) } else { is_music(&path) }), convert_only, stamp, path });
         }
         let plan = Plan { version: 1, key, sources };
         write_json(&plan_path, &plan)?;
@@ -157,7 +159,11 @@ fn artifacts(s: &Settings, dir: &Path, source: &Source, index: usize, tx: &Sende
     // Only the app's own directory is replaced after an incomplete preparation.
     if music_dir.exists() { fs::remove_dir_all(&music_dir).map_err(|e| e.to_string())?; }
     fs::create_dir_all(&music_dir).map_err(|e| e.to_string())?;
-    let outputs = crate::music::prepare(s, &source.path, &music_dir, tx, ctx)?;
+    let outputs = if source.convert_only {
+        crate::music::prepare_conversion_pair(s, &source.path, &music_dir, tx, ctx)?
+    } else {
+        crate::music::prepare(s, &source.path, &music_dir, tx, ctx)?
+    };
     source.stamp.check(&source.path)?;
     let mut artifacts = Vec::new();
     for path in outputs { artifacts.push(Artifact { stamp: Stamp::read(&path)?, path }); }
@@ -169,16 +175,22 @@ fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut 
     let s = &job.settings;
     // Bounded batches give same-session queries a chance between uploads, without
     // giving up the configured concurrency for normal (non-split) files.
-    let max_batch = (s.parallel as usize * 4).clamp(4, 32);
+    let max_batch = if s.browse_namespace.is_empty() || s.browse_namespace.eq_ignore_ascii_case(&s.namespace) {
+        (s.parallel as usize * 2).clamp(2, 16)
+    } else { (s.parallel as usize * 4).clamp(4, 32) };
     let mut batch = Vec::<Item>::new();
     let mut names = BTreeSet::<String>::new();
     for (index, source) in plan.sources.iter().enumerate() {
         pause(stop)?;
-        if source.music && !batch.is_empty() {
+        if !batch.is_empty() && (source.music || crate::session::has_waiting_read(&s.namespace)) {
             send_batch(s, to, &batch, journal, tx, ctx, stop)?;
             batch.clear(); names.clear();
         }
+        let reused = source.music && dir.join(format!("music-{index}")).join("prepared.json").exists();
         let prepared = artifacts(s, dir, source, index, tx, ctx, stop)?;
+        if reused && !job.music_reports.iter().any(|r| r.source.as_str() == &*source.path.to_string_lossy()) {
+            let _ = tx.send(Event::MusicReport(MusicReport { source: source.path.to_string_lossy().into_owned(), detail: "Validated variants restored from upload checkpoint".into(), variants: prepared.len(), confirmed: false }));
+        }
         for (variant, artifact) in prepared.into_iter().enumerate() {
             let item = Item { source: index, variant, artifact };
             if item.done(s, journal) {
@@ -206,6 +218,8 @@ fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut 
             if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; batch.clear(); names.clear(); }
             // Retain the small prepared manifest across interruptions but release large files once all variants are confirmed.
             let prepared: Vec<Artifact> = read_json(&dir.join(format!("music-{index}")).join("prepared.json"))?;
+            let _ = tx.send(Event::MusicConfirmed(source.path.to_string_lossy().into_owned()));
+            ctx.request_repaint();
             for artifact in prepared { let _ = fs::remove_file(artifact.path); }
         }
     }
