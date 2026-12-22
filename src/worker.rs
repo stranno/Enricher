@@ -29,6 +29,7 @@ pub enum Event {
     Confirmed { name: String },
     Encoding { name: String, current: u64, total: u64 },
     EncodingDone,
+    CatalogProgress { processed: usize, total: usize, detail: String },
     ReadWaiting(bool),
     MusicReport(MusicReport),
     MusicConfirmed(String),
@@ -166,6 +167,238 @@ pub(crate) fn transfer(s: &Settings, c: &mut Command, tx: &Sender<Event>, ctx: &
             Err(e) if e.starts_with(CLOCK_INIT_ERROR) && attempt + 1 < hosts.len() => {
                 log(tx, ctx, "Clock setup failed before any confirmed transfer; switching clock source.\n");
                 retry_delay(stop, attempt)?;
+            }
+            result => {
+                if result.is_ok() { remember_clock(s, host); }
+                return result;
+            }
+        }
+    }
+    unreachable!()
+}
+
+// Catalog downloads are read-only and use a separate supervisor. Uploads and
+// their server acknowledgement/checkpoint path are deliberately unchanged.
+const CATALOG_IDLE: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub(crate) struct CatalogDownloadError {
+    pub detail: String,
+    pub fatal: bool,
+    clock_init: bool,
+}
+impl CatalogDownloadError {
+    pub(crate) fn fatal(detail: impl Into<String>) -> Self {
+        Self { detail: detail.into(), fatal: true, clock_init: false }
+    }
+    pub(crate) fn retryable(detail: impl Into<String>) -> Self {
+        Self { detail: detail.into(), fatal: false, clock_init: false }
+    }
+}
+
+// TDL's binary-byte renderer prints e.g. "[0 B in 14m50s; 0 B/s]"
+// or "[2.35 MiB in 2s; 1.17 MiB/s]". Only increasing transferred
+// bytes count as progress; elapsed time, speed, CPU and animation do not.
+fn tdl_download_bytes(line: &str) -> Option<u64> {
+    let (left, right) = line.rsplit_once(" in ")?;
+    if !right.contains(';') || !right.contains(']') { return None; }
+    let (_, value) = left.rsplit_once('[')?;
+    let value = value.trim();
+    let unit_start = value.find(|c: char| c.is_ascii_alphabetic())?;
+    let amount = value[..unit_start].trim().parse::<f64>().ok()?;
+    let factor = match value[unit_start..].trim().to_ascii_uppercase().as_str() {
+        "B" => 1.0,
+        "KIB" => 1024.0, "MIB" => 1048576.0, "GIB" => 1073741824.0,
+        "TIB" => 1099511627776.0,
+        "KB" => 1000.0, "MB" => 1000000.0, "GB" => 1000000000.0,
+        "TB" => 1000000000000.0,
+        _ => return None,
+    };
+    let bytes = amount * factor;
+    (bytes.is_finite() && bytes >= 0.0 && bytes <= u64::MAX as f64)
+        .then_some(bytes.round() as u64)
+}
+
+fn tdl_download_animation(line: &str) -> bool {
+    if line.is_empty() || line.starts_with("CPU:") { return true; }
+    // Overall progress bar without a per-file byte counter.
+    line.strip_prefix('[').and_then(|s| s.split_once(']'))
+        .is_some_and(|(bar, _)| !bar.is_empty() && bar.chars().all(|c|
+            matches!(c, '.' | '#' | '<' | '>' | '=' | '-' | ' ' | '█' | '░' | '▒' | '▓')))
+}
+
+fn tdl_download_fatal(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    ["FLOOD_WAIT", "FLOOD_PREMIUM_WAIT", "FLOOD WAIT", "AUTH_KEY_UNREGISTERED",
+        "AUTH_KEY_INVALID", "AUTH_KEY_DUPLICATED", "SESSION_REVOKED", "SESSION_EXPIRED",
+        "USER_DEACTIVATED", "CHANNEL_PRIVATE", "USER_BANNED_IN_CHANNEL"]
+        .iter().any(|token| upper.contains(*token))
+}
+
+struct DownloadWatch {
+    bytes: u64,
+    last_advance: Instant,
+    last_message: String,
+    fatal: Option<String>,
+    clock_init: bool,
+}
+impl DownloadWatch {
+    fn new(now: Instant) -> Self {
+        Self { bytes: 0, last_advance: now, last_message: String::new(), fatal: None, clock_init: false }
+    }
+    fn observe(&mut self, current: u64, total: u64, now: Instant) {
+        let current = current.min(total);
+        if current > self.bytes {
+            self.bytes = current;
+            self.last_advance = now;
+        }
+    }
+    fn timed_out(&self, now: Instant, timeout: Duration) -> Option<String> {
+        (now.saturating_duration_since(self.last_advance) >= timeout).then(|| {
+            if self.bytes == 0 { format!("No first byte after {}s", timeout.as_secs()) }
+            else { format!("No download progress for {}s ({} received)", timeout.as_secs(), bytes(self.bytes)) }
+        })
+    }
+}
+
+fn catalog_download_once(c: &mut Command, total: u64, name: &str, tx: &Sender<Event>,
+    ctx: &eframe::egui::Context, stop: &AtomicBool, timeout: Duration) -> Result<(), CatalogDownloadError>
+{
+    log(tx, ctx, format!("Running {} (catalog download)\n", c.get_program().to_string_lossy()));
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let (mut child, tree) = crate::process::Tree::spawn(c)
+        .map_err(|e| CatalogDownloadError::fatal(format!("Cannot start TDL download: {e}")))?;
+    let mut tree = Some(tree);
+    let started = Instant::now();
+    let watch = Arc::new(Mutex::new(DownloadWatch::new(started)));
+    fn pump<R: Read + Send + 'static>(r: R, watch: Arc<Mutex<DownloadWatch>>, total: u64,
+        tx: Sender<Event>, ctx: eframe::egui::Context) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(r);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match read_flame_line(&mut reader, &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+                let decoded = String::from_utf8_lossy(&buf).replace("\\u001b[", "\x1b[");
+                let clean = strip_console_escapes(&decoded);
+                let line = clean.trim();
+                if let Some(current) = tdl_download_bytes(line) {
+                    if let Ok(mut state) = watch.lock() { state.observe(current, total, Instant::now()); }
+                    continue;
+                }
+                if tdl_download_animation(line) { continue; }
+                if let Ok(mut state) = watch.lock() {
+                    state.last_message = tail(line, 1000);
+                    if line.contains("build client: create network clock:") { state.clock_init = true; }
+                    if tdl_download_fatal(line) { state.fatal = Some(tail(line, 1000)); }
+                }
+                log(&tx, &ctx, format!("{line}\n"));
+            }
+        })
+    }
+
+    let stdout = child.stdout.take().ok_or_else(|| CatalogDownloadError::fatal("Missing TDL stdout"))?;
+    let stderr = child.stderr.take().ok_or_else(|| CatalogDownloadError::fatal("Missing TDL stderr"))?;
+    let a = pump(stdout, watch.clone(), total, tx.clone(), ctx.clone());
+    let b = pump(stderr, watch.clone(), total, tx.clone(), ctx.clone());
+    let mut last_report = started;
+    let mut last_bytes = 0;
+    let mut interrupted = None;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) => {}
+            Err(e) => {
+                if let Some(tree) = tree.take() {
+                    let _ = tree.stop(&mut child);
+                    drop(tree);
+                }
+                let _ = child.kill();
+                return Err(CatalogDownloadError::fatal(format!("Cannot monitor TDL: {e}")));
+            }
+        }
+        let now = Instant::now();
+        let state = watch.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = now.saturating_duration_since(state.last_advance);
+        let reason = if stop.load(Ordering::Relaxed) {
+            Some(CatalogDownloadError::fatal("Catalog download paused"))
+        } else if let Some(detail) = &state.fatal {
+            Some(CatalogDownloadError::fatal(format!("Telegram requires attention; scan paused: {detail}")))
+        } else {
+            state.timed_out(now, timeout).map(CatalogDownloadError::retryable)
+        };
+        // At most one progress line per second, and only one heartbeat every
+        // 15s when stalled. Do not retain hundreds of unchanged spinner rows.
+        let report_after = if state.bytes > last_bytes { Duration::from_secs(1) } else { Duration::from_secs(15) };
+        if now.duration_since(last_report) >= report_after {
+            log(tx, ctx, format!("Catalog download {name}: {} / {} · {}s elapsed · {}s without progress\n",
+                bytes(state.bytes), bytes(total), started.elapsed().as_secs(), idle.as_secs()));
+            last_bytes = state.bytes;
+            last_report = now;
+        }
+        drop(state);
+        if let Some(reason) = reason {
+            log(tx, ctx, format!("Catalog download: {}; stopping this TDL process\n", reason.detail));
+            // Only stop the job-owned TDL process tree; never kill unrelated
+            // TDL sessions or jobs. Do not launch another download if stopping fails.
+            if let Some(tree) = tree.take() {
+                if let Err(e) = tree.stop(&mut child) {
+                    // Closing a Windows job is another containment safeguard.
+                    // If termination still cannot be verified, abort this scan
+                    // without starting another process or joining blocked pipes.
+                    drop(tree);
+                    if let Err(kill_error) = child.kill() {
+                        if !matches!(child.try_wait(), Ok(Some(_))) {
+                            return Err(CatalogDownloadError::fatal(format!("Cannot stop catalog TDL process tree: {e}; {kill_error}")));
+                        }
+                    }
+                    interrupted = Some(CatalogDownloadError::fatal(format!("Cannot stop catalog TDL process tree cleanly: {e}")));
+                } else {
+                    drop(tree);
+                    interrupted = Some(reason);
+                }
+            }
+            break child.wait().map_err(|e| CatalogDownloadError::fatal(format!("Cannot reap TDL: {e}")));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    drop(tree);
+    let _ = a.join();
+    let _ = b.join();
+    if let Some(error) = interrupted { return Err(error); }
+    let status = status?;
+    let state = watch.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(detail) = &state.fatal {
+        return Err(CatalogDownloadError::fatal(format!("Telegram requires attention; scan paused: {detail}")));
+    }
+    if status.success() {
+        log(tx, ctx, format!("Catalog TDL process finished in {:.2}s; validating output\n", started.elapsed().as_secs_f64()));
+        Ok(())
+    } else {
+        let mut error = CatalogDownloadError::retryable(format!("TDL exited with {status}: {}", state.last_message));
+        error.clock_init = state.clock_init && state.bytes == 0;
+        Err(error)
+    }
+}
+
+pub(crate) fn catalog_download(s: &Settings, c: &Command, total: u64, name: &str, tx: &Sender<Event>,
+    ctx: &eframe::egui::Context, stop: &AtomicBool) -> Result<(), CatalogDownloadError>
+{
+    let _permit = crate::session::acquire(&s.namespace, false, stop,
+        || log(tx, ctx, "Catalog download waiting for Telegram query to finish…\n"))
+        .map_err(CatalogDownloadError::fatal)?;
+    let hosts = clock_hosts(s);
+    for (attempt, host) in hosts.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) { return Err(CatalogDownloadError::fatal("Catalog download paused")); }
+        let mut command = with_clock(c, host).map_err(CatalogDownloadError::fatal)?;
+        log(tx, ctx, format!("Catalog download clock: {} (attempt {})\n", clock_label(host), attempt + 1));
+        match catalog_download_once(&mut command, total, name, tx, ctx, stop, CATALOG_IDLE) {
+            Err(e) if e.clock_init && !e.fatal && attempt + 1 < hosts.len() => {
+                log(tx, ctx, "Clock setup failed before any catalog bytes; switching clock source.\n");
+                retry_delay(stop, attempt).map_err(CatalogDownloadError::fatal)?;
             }
             result => {
                 if result.is_ok() { remember_clock(s, host); }
@@ -750,6 +983,48 @@ mod tests {
         assert!(parse_topic_confirmation(r#"Created topic -1 "bad""#).is_none());
         assert_eq!(clock_hosts(&s)[1], "");
         assert!(!retryable_read("AUTH_KEY_UNREGISTERED"));
+    }
+    #[test]
+    fn catalog_download_counts_only_increasing_transferred_bytes() {
+        let start = Instant::now();
+        let limit = Duration::from_secs(60);
+        let mut watch = DownloadWatch::new(start);
+        let line = "Multimedia(2054978403):2190 -~ ...  0.0% [........] [0 B in 15m38.863s; 0 B/s]";
+        assert_eq!(tdl_download_bytes(line), Some(0));
+        assert_eq!(tdl_download_bytes("track 12.0% [1.50 MiB in 2s; 768 KiB/s]"), Some(1572864));
+        assert_eq!(tdl_download_bytes("CPU: 0.00% Memory: 28 MB Goroutines: 47"), None);
+        assert!(tdl_download_animation("CPU: 0.00% Memory: 28 MB Goroutines: 47"));
+        assert!(tdl_download_animation("[................................] [15m39s]"));
+        assert!(!tdl_download_animation("[ERROR] connection failed"));
+        // Hundreds of zero-byte heartbeats do not extend the first-byte deadline.
+        for second in 0..60 {
+            watch.observe(tdl_download_bytes(line).unwrap(), 10_000_000, start + Duration::from_secs(second));
+        }
+        assert!(watch.timed_out(start + limit, limit).unwrap().contains("No first byte"));
+        watch.observe(1572864, 10_000_000, start + Duration::from_secs(50));
+        watch.observe(1572864, 10_000_000, start + Duration::from_secs(100));
+        assert!(watch.timed_out(start + Duration::from_secs(109), limit).is_none());
+        assert!(watch.timed_out(start + Duration::from_secs(110), limit).unwrap().contains("No download progress"));
+        watch.observe(2_000_000, 10_000_000, start + Duration::from_secs(111));
+        assert!(watch.timed_out(start + Duration::from_secs(150), limit).is_none());
+        assert!(tdl_download_fatal("rpc error: FLOOD_WAIT_120"));
+        assert!(tdl_download_fatal("SESSION_REVOKED"));
+        assert!(!tdl_download_fatal("connection reset"));
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn catalog_supervisor_stops_a_stalled_child() {
+        #[cfg(windows)]
+        let mut cmd = { let mut c = Command::new("cmd.exe"); c.args(["/d","/c","ping -n 20 127.0.0.1 >nul"]); c };
+        #[cfg(unix)]
+        let mut cmd = { let mut c = Command::new("sh"); c.args(["-c","sleep 20"]); c };
+        let (tx, _rx) = mpsc::channel();
+        let ctx = eframe::egui::Context::default();
+        let error = catalog_download_once(&mut cmd, 1000, "#test", &tx, &ctx,
+            &AtomicBool::new(false), Duration::from_millis(300)).unwrap_err();
+        assert!(!error.fatal, "{error:?}");
+        assert!(error.detail.contains("No first byte"), "{error:?}");
     }
     #[test]
     fn forumclone_progress_parser_matches_real_output() {

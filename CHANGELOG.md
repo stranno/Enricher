@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.8
+
+- Supervise read-only Replay catalog downloads with a 60-second first-byte and inactivity timeout, a private process tree, and at most two retries in fresh temporary directories.
+- Persist deferred audio IDs and reasons, revisit them on incremental scans, and commit completed metadata individually. Pause after three consecutive exhausted downloads or explicit Telegram flood-wait/authentication/access errors.
+- Replace repetitive TDL progress animations with compact byte/idle-time reports and show aggregate catalog progress and results in the queue.
+- Add regression coverage for progress parsing, a stalled subprocess, and deferred IDs surviving cursor advancement and database reopening. Keep upload acknowledgement and catalog wire format unchanged.
+
 ## 0.1.7
 
 - Restore the required `type: "message"` field in single-audio TDL download requests; TDL previously skipped these entries silently.

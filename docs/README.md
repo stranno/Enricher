@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.7, experimental)
+## Current version (0.1.8, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -69,6 +69,17 @@ Existing source scans do not fetch external lyrics or other metadata or
 measure missing gain; use the normal enrichment pipeline for new music.
 Scanning uses TDL's single-document download and `--restart`; do not
 run another TDL download in the same namespace during a scan.
+
+The catalog download supervisor stops a read-only download after 60 seconds
+without increasing transferred bytes (including waiting for the first byte).
+It retries an individual document at most twice, then records it as deferred
+and continues. Completed metadata is committed to SQLite as each track finishes;
+later incremental scans revisit deferred IDs as well as new messages. Three
+consecutive exhausted downloads pause the scan, as do explicit Telegram
+authentication/access or flood-wait errors. The activity panel and queue show
+compact progress and a scan summary. Successful entries may be published even
+when some documents are deferred. Upload confirmation and recovery are unchanged.
+
 
 The [Replay catalog protocol](REPLAY-CATALOG.md) describes the format in
 the distribution (in the repository, see

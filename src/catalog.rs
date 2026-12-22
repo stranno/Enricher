@@ -12,7 +12,8 @@ use std::fs;
 use std::io::{BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc::Sender, atomic::{AtomicBool, Ordering}};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::thread;
 
 pub const MARKER: &str = "ReplayCatalogV1";
 const MAX_ROWS: usize = 128;
@@ -20,6 +21,8 @@ const MAX_JSON: usize = 8 * 1024 * 1024;
 const MAX_IMAGE: usize = 512 * 1024;
 const MAX_EXPORT: u64 = 256 * 1024 * 1024;
 const MAX_SCAN_FILE: u64 = 512 * 1024 * 1024;
+const SCAN_ATTEMPTS: usize = 3;
+const MAX_CONSECUTIVE_DOWNLOAD_FAILURES: usize = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RemoteReceipt {
@@ -108,6 +111,8 @@ impl Catalog {
             CREATE TABLE IF NOT EXISTS artwork(hash TEXT PRIMARY KEY, jpeg BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS checkpoints(namespace TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, high INTEGER NOT NULL,
                 PRIMARY KEY(namespace,chat,topic));
+            CREATE TABLE IF NOT EXISTS deferred(namespace TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL, message INTEGER NOT NULL,
+                filename TEXT NOT NULL, reason TEXT NOT NULL, updated INTEGER NOT NULL, PRIMARY KEY(namespace,chat,topic,message));
             CREATE TABLE IF NOT EXISTS outbox(namespace TEXT NOT NULL, chat INTEGER NOT NULL, topic INTEGER NOT NULL,
                 digest TEXT NOT NULL, payload BLOB NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(namespace,chat,topic));").map_err(db_err)?;
         Ok(Self { db })
@@ -126,6 +131,8 @@ impl Catalog {
           ON CONFLICT(namespace,chat,message) DO UPDATE SET topic=excluded.topic,document=excluded.document,
           bytes=excluded.bytes,filename=excluded.filename,body=excluded.body,digest=excluded.digest,artwork=excluded.artwork",
           params![ns,r.chat,r.topic,r.message,entry.document,entry.bytes as i64,entry.file,body,digest,entry.artwork]).map_err(db_err)?;
+        tx.execute("DELETE FROM deferred WHERE namespace=?1 AND chat=?2 AND topic=?3 AND message=?4",
+            params![ns,r.chat,r.topic,r.message]).map_err(db_err)?;
         tx.commit().map_err(db_err)
     }
     fn same_document(&self, ns: &str, r: &RemoteReceipt) -> Result<bool, String> {
@@ -143,6 +150,30 @@ impl Catalog {
             ON CONFLICT(namespace,chat,topic) DO UPDATE SET high=max(high,excluded.high)",
             params![ns,source.chat,source.topic.unwrap_or(0),high]).map_err(db_err)?;
         Ok(())
+    }
+    fn defer(&self, ns: &str, source: &Destination, message: i64, filename: &str, reason: &str) -> Result<(), String> {
+        let reason: String = reason.chars().take(1000).collect();
+        self.db.execute("INSERT INTO deferred(namespace,chat,topic,message,filename,reason,updated) VALUES(?1,?2,?3,?4,?5,?6,?7)
+            ON CONFLICT(namespace,chat,topic,message) DO UPDATE SET filename=excluded.filename,reason=excluded.reason,updated=excluded.updated",
+            params![ns,source.chat,source.topic.unwrap_or(0),message,filename,reason,now() as i64]).map_err(db_err)?;
+        Ok(())
+    }
+    fn clear_deferred(&self, ns: &str, source: &Destination, message: i64) -> Result<(), String> {
+        self.db.execute("DELETE FROM deferred WHERE namespace=?1 AND chat=?2 AND topic=?3 AND message=?4",
+            params![ns,source.chat,source.topic.unwrap_or(0),message]).map_err(db_err)?;
+        Ok(())
+    }
+    fn deferred_count(&self, ns: &str, source: &Destination) -> Result<u64, String> {
+        self.db.query_row("SELECT count(*) FROM deferred WHERE namespace=?1 AND chat=?2 AND topic=?3",
+            params![ns,source.chat,source.topic.unwrap_or(0)], |r| r.get::<_,i64>(0)).map(|n| n as u64).map_err(db_err)
+    }
+    fn scan_low(&self, ns: &str, source: &Destination) -> Result<i64, String> {
+        let next = self.high(ns,source)?.saturating_add(1);
+        let oldest: Option<i64> = self.db.query_row("SELECT min(message) FROM deferred WHERE namespace=?1 AND chat=?2 AND topic=?3",
+            params![ns,source.chat,source.topic.unwrap_or(0)], |r| r.get(0)).map_err(db_err)?;
+        // A selected scan or full verification can defer an older message
+        // below the current high-water mark. Never lose that pending ID.
+        Ok(oldest.map_or(next, |id| id.min(next)))
     }
     fn pending(&self, ns: &str, source: &Destination) -> Result<Vec<Pending>, String> {
         let mut stmt = self.db.prepare("SELECT body,digest FROM entries WHERE namespace=?1 AND chat=?2 AND topic=?3 AND digest<>published ORDER BY message LIMIT 128").map_err(db_err)?;
@@ -351,20 +382,71 @@ fn completed_download(out: &Path, expected_bytes: u64) -> Result<PathBuf,String>
     Ok(path)
 }
 
-fn download_one(s: &Settings, r: &RemoteReceipt, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(tempfile::TempDir,PathBuf),String> {
-    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+fn download_one(s: &Settings, r: &RemoteReceipt, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool)
+    -> Result<(tempfile::TempDir,PathBuf),worker::CatalogDownloadError>
+{
+    use worker::CatalogDownloadError as Error;
+    let dir = tempfile::tempdir().map_err(|e| Error::fatal(e.to_string()))?;
     let out = dir.path().join("audio");
-    fs::create_dir(&out).map_err(|e| e.to_string())?;
+    fs::create_dir(&out).map_err(|e| Error::fatal(e.to_string()))?;
     let spec = dir.path().join("download.json");
     // TDL selects by exact chat/message ID; the remote filename is never used as a path.
-    fs::write(&spec,serde_json::to_vec(&download_spec(r)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let mut cmd=worker::tdl(s)?;
+    fs::write(&spec,serde_json::to_vec(&download_spec(r)).map_err(|e| Error::fatal(e.to_string()))?)
+        .map_err(|e| Error::fatal(e.to_string()))?;
+    let mut cmd=worker::tdl(s).map_err(Error::fatal)?;
     cmd.args(["dl","-f"]).arg(&spec).arg("-d").arg(&out).args(["--template",DOWNLOAD_NAME,"--restart"]);
     worker::transfer_args(&mut cmd,s);
     worker::log(tx,ctx,format!("Replay catalog: downloading #{} · {} · {}\n",r.message,r.file,crate::model::bytes(r.bytes)));
-    worker::transfer(s,&mut cmd,tx,ctx,stop,&mut |_| Ok(()))?;
-    let file=completed_download(&out,r.bytes)?;
+    worker::catalog_download(s,&cmd,r.bytes,&format!("#{}",r.message),tx,ctx,stop)?;
+    let file=completed_download(&out,r.bytes).map_err(Error::retryable)?;
     Ok((dir,file))
+}
+
+#[derive(Default)]
+struct ScanStats {
+    total: usize, done: usize, cached: usize, skipped: usize, deferred: usize,
+    attempts: usize, retries: usize, downloaded: u64,
+}
+impl ScanStats {
+    fn processed(&self) -> usize { self.done + self.cached + self.skipped + self.deferred }
+    fn text(&self, started: Instant) -> String {
+        format!("Replay catalog: {}/{} checked · {} new/updated · {} unchanged · {} deferred · {} too large · {} attempts / {} retries · {} verified audio · {}s elapsed",
+            self.processed(),self.total,self.done,self.cached,self.deferred,self.skipped,
+            self.attempts,self.retries,crate::model::bytes(self.downloaded),started.elapsed().as_secs())
+    }
+    fn update(&self, started: Instant, tx: &Sender<Event>, ctx: &egui::Context) {
+        let _ = tx.send(Event::CatalogProgress { processed: self.processed(), total: self.total, detail: self.text(started) });
+        ctx.request_repaint();
+    }
+}
+
+fn download_with_retries(s: &Settings, r: &RemoteReceipt, stats: &mut ScanStats, started: Instant,
+    tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool)
+    -> Result<(tempfile::TempDir,PathBuf),worker::CatalogDownloadError>
+{
+    use worker::CatalogDownloadError as Error;
+    for attempt in 0..SCAN_ATTEMPTS {
+        active(stop).map_err(Error::fatal)?;
+        if attempt>0 {
+            let delay = 2 * attempt as u64;
+            worker::log(tx,ctx,format!("Retrying catalog #{} ({}/{SCAN_ATTEMPTS}) in {delay}s\n",r.message,attempt+1));
+            for _ in 0..delay*10 {
+                active(stop).map_err(Error::fatal)?;
+                thread::sleep(Duration::from_millis(100));
+            }
+            stats.retries+=1;
+        }
+        stats.attempts+=1;
+        stats.update(started,tx,ctx);
+        match download_one(s,r,tx,ctx,stop) {
+            Ok(value)=>{ stats.downloaded=stats.downloaded.saturating_add(r.bytes); return Ok(value); },
+            Err(e) if !e.fatal && attempt+1<SCAN_ATTEMPTS => {
+                worker::log(tx,ctx,format!("Catalog #{} attempt {}/{SCAN_ATTEMPTS} failed: {}\n",r.message,attempt+1,e.detail));
+            }
+            Err(e)=>return Err(e),
+        }
+    }
+    unreachable!()
 }
 
 pub fn scan(s: &Settings, from: &Destination, selected: &[i64], full: bool, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<String,String> {
@@ -372,39 +454,95 @@ pub fn scan(s: &Settings, from: &Destination, selected: &[i64], full: bool, tx: 
     let mut db=Catalog::open()?;
     let selected:BTreeSet<i64>=selected.iter().copied().filter(|id| *id>0).collect();
     let (low,high) = if selected.is_empty() {
-        (if full { 0 } else { db.high(&s.namespace,from)?.saturating_add(1) },i32::MAX as i64)
+        (if full { 0 } else { db.scan_low(&s.namespace,from)? },i32::MAX as i64)
     } else { (*selected.first().unwrap(),*selected.last().unwrap()) };
     if low>high { return Ok("No new catalog messages".into()); }
+    let started=Instant::now();
     let export = fetch_export(s,from,low,high,tx,ctx,stop)?;
-    let mut checkpoint=low.saturating_sub(1);
-    let mut done=0;let mut cached=0;let mut skipped=0;let mut failures=0;
-    // Keep raw export private and temporary. Each downloaded audio file is
-    // deleted as soon as its metadata has been durably saved to SQLite.
-    for m in export.messages {
-        active(stop)?;
-        checkpoint=checkpoint.max(m.id);
-        if (!selected.is_empty() && !selected.contains(&m.id)) || !audio_name(&m.file) { continue; }
-        let Some(r)=raw_receipt(&m,from) else { failures+=1;worker::log(tx,ctx,format!("Replay catalog: cannot verify channel/document for #{}; skipped\n",m.id));continue; };
-        if r.bytes>MAX_SCAN_FILE { skipped+=1;worker::log(tx,ctx,format!("Replay catalog: #{} exceeds 512 MiB scan limit\n",m.id));continue; }
-        if db.same_document(&s.namespace,&r)? { cached+=1;continue; }
-        let (_dir,path)=download_one(s,&r,tx,ctx,stop)
-            .map_err(|e|format!("Catalog download stopped at #{}: {e}. {done} new records and {cached} unchanged retained.",r.message))?;
-        let result=(||->Result<(),String>{
+    let checkpoint=export.messages.iter().map(|m|m.id).max().unwrap_or(low.saturating_sub(1));
+    let mut media:Vec<_>=export.messages.into_iter().filter(|m|
+        m.id>0 && (selected.is_empty() || selected.contains(&m.id)) && audio_name(&m.file)).collect();
+    media.sort_by_key(|m| m.id);
+    let mut stats=ScanStats { total:media.len(), ..Default::default() };
+    let mut consecutive_download_failures=0;
+    stats.update(started,tx,ctx);
+    worker::log(tx,ctx,format!("Replay catalog: {} eligible audio messages in selected source; {} previously deferred\n", stats.total, db.deferred_count(&s.namespace,from)?));
+    // Successful rows are committed independently. Failures are retained by
+    // exact source/message ID, so a later incremental scan can revisit them.
+    let result=(||->Result<(),String>{
+        for m in media {
             active(stop)?;
-            let (row,art)=entry(s,&r,&path,None,tx,ctx)?;
-            db.put(&s.namespace,&r,&row,art.as_deref())?;
-            Ok(())
-        })();
-        match result {
-            Ok(())=>{done+=1;worker::log(tx,ctx,format!("Replay catalog: #{} indexed · {}\n",r.message,r.file));},
-            Err(e)=>{active(stop)?;failures+=1;worker::log(tx,ctx,format!("Replay catalog: #{} failed: {e}\n",r.message));}
+            let Some(r)=raw_receipt(&m,from) else {
+                db.defer(&s.namespace,from,m.id,&m.file,"Cannot verify channel/document")?;
+                stats.deferred+=1;
+                worker::log(tx,ctx,format!("Replay catalog: cannot verify channel/document for #{}; deferred\n",m.id));
+                stats.update(started,tx,ctx);
+                continue;
+            };
+            if r.bytes>MAX_SCAN_FILE {
+                stats.skipped+=1;
+                db.clear_deferred(&s.namespace,from,r.message)?;
+                worker::log(tx,ctx,format!("Replay catalog: #{} exceeds 512 MiB scan limit\n",r.message));
+                stats.update(started,tx,ctx);
+                continue;
+            }
+            if db.same_document(&s.namespace,&r)? {
+                db.clear_deferred(&s.namespace,from,r.message)?;
+                stats.cached+=1;
+                // Cached checks need no individual log lines.
+                if stats.processed()%25==0 || stats.processed()==stats.total { stats.update(started,tx,ctx); }
+                continue;
+            }
+            let (_dir,path)=match download_with_retries(s,&r,&mut stats,started,tx,ctx,stop) {
+                Ok(value)=>{ consecutive_download_failures=0; value },
+                Err(e)=>{
+                    active(stop)?;
+                    db.defer(&s.namespace,from,r.message,&r.file,&e.detail)?;
+                    stats.deferred+=1;
+                    consecutive_download_failures+=1;
+                    worker::log(tx,ctx,format!("Replay catalog: #{} deferred · {}: {}\n",r.message,r.file,e.detail));
+                    stats.update(started,tx,ctx);
+                    if e.fatal { return Err(e.detail); }
+                    if consecutive_download_failures>=MAX_CONSECUTIVE_DOWNLOAD_FAILURES {
+                        return Err("Three consecutive audio downloads failed after retries; scan paused to avoid hammering an unavailable connection. Retry later.".into());
+                    }
+                    continue;
+                }
+            };
+            active(stop)?;
+            match entry(s,&r,&path,None,tx,ctx) {
+                Ok((row,art))=>{
+                    // A storage error is not an individual audio error: stop the
+                    // scan rather than lose metadata or advance the checkpoint.
+                    db.put(&s.namespace,&r,&row,art.as_deref())?;
+                    stats.done+=1;
+                    worker::log(tx,ctx,format!("Replay catalog: #{} indexed · {}\n",r.message,r.file));
+                },
+                Err(e)=>{
+                    active(stop)?;
+                    db.defer(&s.namespace,from,r.message,&r.file,&e)?;
+                    stats.deferred+=1;
+                    worker::log(tx,ctx,format!("Replay catalog: #{} analysis deferred: {e}\n",r.message));
+                }
+            }
+            stats.update(started,tx,ctx);
         }
+        active(stop)?;
+        // Any deferred record was durably stored before this cursor can advance.
+        // scan_low revisits the oldest pending ID even when below the cursor.
+        if selected.is_empty() && checkpoint>0 {
+            db.set_high(&s.namespace,from,checkpoint)?;
+        }
+        Ok(())
+    })();
+    stats.update(started,tx,ctx);
+    let remaining=db.deferred_count(&s.namespace,from)?;
+    let report=format!("{} · {remaining} pending in source. Completed metadata retained; publish it or retry pending audio.",stats.text(started));
+    worker::log(tx,ctx,format!("{report}\n"));
+    match result {
+        Err(e)=>Err(format!("{e}\n{report}")),
+        Ok(())=>Ok(report),
     }
-    if selected.is_empty() && failures==0 && skipped==0 && checkpoint>0 {
-        db.set_high(&s.namespace,from,checkpoint)?;
-    }
-    let report=format!("Replay catalog: {done} new/updated, {cached} unchanged, {skipped} too large, {failures} failed. Publish from this source when ready.");
-    if failures>0 { Err(report) } else { Ok(report) }
 }
 
 fn payload(source:&Destination, entries:&[Entry], images:&BTreeMap<String,String>) -> Result<Vec<u8>,String> {
@@ -511,6 +649,32 @@ mod tests {
     fn dest()->Destination{Destination{chat:1234567890,topic:Some(42),label:"Music".into(),pending_title:None}}
     fn remote(message:i64)->RemoteReceipt{RemoteReceipt{peer:"channel".into(),chat:1234567890,topic:42,message,file:"Song.flac".into(),bytes:1000,document:9876543210}}
     fn row(r:&RemoteReceipt)->Entry{Entry{message:r.message,document:Some(r.document.to_string()),file:r.file.clone(),bytes:r.bytes,recording_id:Some(format!("sha256:{}","a".repeat(64))),duration_ms:180000,codec:"flac".into(),sample_rate:44100,channels:2,bitrate:900000,tags:BTreeMap::from([("title".into(),"Álbum".into())]),artwork:None,embedded_art_complete:true}}
+    #[test] fn deferred_message_survives_cursor_advance_and_reopen(){
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("db");
+        let d=dest();
+        {
+            let db=Catalog::at(&path).unwrap();
+            db.set_high("default",&d,100).unwrap();
+            db.defer("default",&d,7,"Song.flac","No first byte").unwrap();
+            db.defer("default",&d,80,"Other.mp3","Timeout").unwrap();
+            db.set_high("default",&d,200).unwrap();
+            assert_eq!(db.scan_low("default",&d).unwrap(),7);
+            assert_eq!(db.deferred_count("default",&d).unwrap(),2);
+            assert_eq!(db.deferred_count("other",&d).unwrap(),0);
+            let mut other=d.clone();other.topic=Some(43);
+            assert_eq!(db.deferred_count("default",&other).unwrap(),0);
+        }
+        let mut db=Catalog::at(&path).unwrap();
+        assert_eq!(db.scan_low("default",&d).unwrap(),7);
+        let r=remote(7);
+        db.put("default",&r,&row(&r),None).unwrap();
+        assert_eq!(db.scan_low("default",&d).unwrap(),80);
+        db.clear_deferred("default",&d,80).unwrap();
+        assert_eq!(db.scan_low("default",&d).unwrap(),201);
+        assert_eq!(db.deferred_count("default",&d).unwrap(),0);
+        assert_eq!(db.pending("default",&d).unwrap().len(),1);
+    }
     #[test] fn download_request_matches_tdl_message_schema(){
         let r=remote(7);
         let value=serde_json::to_value(download_spec(&r)).unwrap();

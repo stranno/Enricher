@@ -343,6 +343,7 @@ struct App {
     read_active: Option<String>,
     read_waiting: bool,
     encoding: Option<(String, u64, u64)>,
+    catalog_progress: Option<(usize, usize, String)>,
     read_cancel: Option<Arc<AtomicBool>>,
     stopping_transfer: bool,
     progress: TransferProgress,
@@ -394,7 +395,7 @@ impl App {
         let (read_tx, read_rx) = mpsc::channel();
         Self { store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
-            cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
+            cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, catalog_progress: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
     }
 
@@ -439,6 +440,7 @@ impl App {
             return;
         }
         if self.active.is_some() { return; }
+        self.catalog_progress = None;
         self.active = Some(label.clone());
         self.active_job = id;
         self.append_log(&format!("\n--- {label} ---\n"));
@@ -492,6 +494,9 @@ impl App {
                     self.encoding = Some((name, current, total));
                 }
                 Event::EncodingDone => { self.encoding = None; }
+                Event::CatalogProgress { processed, total, detail } => {
+                    if !read { self.catalog_progress = Some((processed, total, detail)); }
+                }
                 Event::MusicReport(report) => {
                     if let Some(job) = self.active_job.and_then(|id| self.state.jobs.iter_mut().find(|job| job.id == id)) {
                         if let Some(existing) = job.music_reports.iter_mut().find(|r| r.source == report.source) { *existing = report; }
@@ -515,6 +520,7 @@ impl App {
                     } else {
                         self.active = None;
                         self.encoding = None;
+                        self.catalog_progress = None;
                         self.cancel = None;
                         self.stopping_transfer = false;
                         self.active_job.take()
@@ -1332,6 +1338,11 @@ impl App {
                     if self.persist() { for id in done { let _ = upload::cleanup(id); } }
                 }
             });
+            if let Some((processed, total, detail)) = &self.catalog_progress {
+                let fraction = if *total > 0 { *processed as f32 / *total as f32 } else { 0.0 };
+                ui.add(egui::ProgressBar::new(fraction).text(format!("Catalog scan: {processed}/{total} checked")));
+                ui.label(RichText::new(detail).small());
+            }
             if let Some((name, current, total)) = &self.encoding {
                 let fraction = if *total > 0 { *current as f32 / *total as f32 } else { 0.0 };
                 ui.add(egui::ProgressBar::new(fraction).text(if *total > 0 {
