@@ -2,6 +2,7 @@
 
 mod model;
 mod music;
+mod catalog;
 mod process;
 mod session;
 mod upload;
@@ -1160,6 +1161,47 @@ impl App {
                         if !selected.messages.is_empty() { dropped = Some(DropItems::Remote(selected, target.clone())); }
                     }
                 }
+                ui.menu_button("Replay catalog…", |ui| {
+                    let allowed = self.chats.iter().find(|c| c.id == target.chat).is_some_and(|c|
+                        (c.kind == "channel" || c.kind == "group") &&
+                        (c.topics.is_empty() || target.topic.is_some()));
+                    if !allowed {
+                        ui.label("Select a channel or an individual forum topic (including General).");
+                        return;
+                    }
+                    let chosen: Vec<i64> = tab.export.as_ref().map(|export| export.messages.iter()
+                        .filter(|m| tab.selected.contains(&m.id) && catalog::audio_name(&m.file)).map(|m| m.id).collect()).unwrap_or_default();
+                    if ui.add_enabled(!chosen.is_empty(),egui::Button::new("Scan selected audio")).clicked() {
+                        let yes=rfd::MessageDialog::new().set_title("Index selected audio?")
+                            .set_description(format!("Index {} selected audio messages from {}. Download unmatched audio temporarily and read embedded tags, lyrics, artwork and ReplayGain. Telegram originals remain unchanged.",chosen.len(),target.label))
+                            .set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes;
+                        if yes { actions.push(Action::CatalogScan{from:target.clone(),selected:chosen,full:false}); }
+                        ui.close_menu();
+                    }
+                    if ui.button("Scan source incrementally").clicked() {
+                        let yes=rfd::MessageDialog::new().set_title("Index this music source?")
+                            .set_description(format!("Scan new audio messages from {}. The first run may download all audio in this one channel/topic; later runs skip indexed messages. Uses temporary files and does not change Telegram.",target.label))
+                            .set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes;
+                        if yes {actions.push(Action::CatalogScan{from:target.clone(),selected:vec![],full:false});}
+                        ui.close_menu();
+                    }
+                    if ui.button("Verify all source messages").on_hover_text("Check the full source for changes in document IDs; unchanged documents are not downloaded again.").clicked() {
+                        let yes=rfd::MessageDialog::new().set_title("Verify full catalog source?")
+                            .set_description(format!("Check {} from the beginning and scan only documents missing or changed in the local catalog. This may take time.",target.label))
+                            .set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes;
+                        if yes {actions.push(Action::CatalogScan{from:target.clone(),selected:vec![],full:true});}
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.add_enabled(settings.use_forumclone,egui::Button::new("Publish pending catalog")).clicked() {
+                        let yes=rfd::MessageDialog::new().set_title("Publish Replay catalog?")
+                            .set_description(format!("Send pending metadata records, lyrics and compressed artwork as compact .json.gz documents to {}. Anyone with access to this source can read the catalog. No audio files are resent and unchanged records are not republished.",target.label))
+                            .set_buttons(rfd::MessageButtons::YesNo).show()==rfd::MessageDialogResult::Yes;
+                        if yes {actions.push(Action::CatalogPublish{to:target.clone()});}
+                        ui.close_menu();
+                    }
+                    ui.label(RichText::new("Channels / supergroup topics · no Saved Messages").small());
+                });
                 ui.menu_button("Copy location to…", |ui| {
                     if other_destinations.is_empty() { ui.label("Open another Telegram tab and select a destination topic."); }
                     for to in &other_destinations {
@@ -1362,6 +1404,13 @@ impl App {
                                     if *recursive { "Recursive" } else { "Top level" }, if *music { "Music auto" } else { "Originals" })).small().color(Color32::GRAY));
                                 ui.push_id(job.id, |ui| { ui.collapsing("Selected paths", |ui| { for p in roots { ui.label(p.display().to_string()); } }); });
                             }
+                            Action::CatalogScan { from, selected, full } => {
+                                ui.label(RichText::new(format!("Chat {} / {:?} · {}",from.chat,from.topic,
+                                    if *full {"Verify all"} else if selected.is_empty() {"Incremental"} else {"Selected messages"})).small().color(Color32::GRAY));
+                            }
+                            Action::CatalogPublish { to } => {
+                                ui.label(RichText::new(format!("Chat {} / {:?} · pending JSON.gz only",to.chat,to.topic)).small().color(Color32::GRAY));
+                            }
                             Action::FolderTopics { root, to, .. } => {
                                 ui.label(format!("{} → chat {} (originals)", root.display(), to.chat));
                             }
@@ -1402,7 +1451,11 @@ impl App {
                 }
                 if let Some(id) = retry {
                     if let Some(job) = self.state.jobs.iter().find(|j| j.id == id) {
-                        let help = if job.action.is_checkpointed_upload() {
+                        let help = if matches!(&job.action,Action::CatalogPublish{..}) {
+                            "The durable catalog outbox will check the exact content-addressed document and caption in Telegram before trying an uncertain publication again. Continue?"
+                        } else if matches!(&job.action,Action::CatalogScan{..}) {
+                            "Completed catalog records remain saved; unchanged documents will be skipped. Continue the analysis?"
+                        } else if job.action.is_checkpointed_upload() {
                             "Confirmed files and binary parts will be skipped when a checkpoint is available. If Telegram accepted a send immediately before interruption, but no acknowledgement was saved, it may still be present. Check the destination before resuming; remove and queue only the missing files when necessary. Resume the remaining items?"
                         } else if job.action.is_transfer() {
                             "This operation uses the underlying TDL/ForumClone state, not the per-part upload checkpoint. Review the destination/local files first. Retrying may repeat unconfirmed work. Resume?"
@@ -1499,6 +1552,8 @@ impl App {
                 ui.separator();
                 ui.heading("Music enrichment");
                 ui.checkbox(&mut draft.auto_music, "Automatic music upload: FLAC + MP3, or existing MP3");
+                ui.checkbox(&mut draft.replay_catalog, "Collect Replay catalog metadata for confirmed audio uploads")
+                    .on_hover_text("Requires exact server receipts from ForumClone 0.3.6+. Does not publish automatically. Original transfers remain byte-for-byte unchanged.");
                 ui.checkbox(&mut draft.replay_gain, "Calculate per-track ReplayGain and peak (no normalization)");
                 ui.checkbox(&mut draft.online_tags, "Fill missing tags via MusicBrainz");
                 ui.checkbox(&mut draft.online_art, "Find missing embedded covers via Cover Art Archive");

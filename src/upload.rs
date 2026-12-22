@@ -2,6 +2,7 @@
 //! ForumClone emits its server-confirmed "Sent" record (or TDL exits successfully).
 //! Never infer a successful send from a percentage or a filename in a chat.
 use crate::model::*;
+use crate::catalog::{self, RemoteReceipt};
 use crate::worker::{self, Event};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -69,11 +70,19 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     let file = File::open(path).map_err(|e| e.to_string())?;
     serde_json::from_reader(BufReader::new(file)).map_err(|e| format!("{}: {e}", path.display()))
 }
-struct Journal { confirmed: BTreeSet<Receipt>, file: File }
+#[derive(Serialize, Deserialize)]
+struct JournalRecord {
+    #[serde(flatten)]
+    receipt: Receipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    remote: Option<RemoteReceipt>,
+}
+struct Journal { confirmed: BTreeSet<Receipt>, remote: BTreeMap<Receipt, RemoteReceipt>, file: File }
 impl Journal {
     fn open(path: &Path) -> Result<Self, String> {
         let mut file = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path).map_err(|e| e.to_string())?;
         let mut confirmed = BTreeSet::new();
+        let mut remote = BTreeMap::new();
         let mut offset = 0u64;
         {
             let mut reader = BufReader::new(&file);
@@ -84,22 +93,38 @@ impl Journal {
                 if size == 0 { break; }
                 // A power loss can truncate the last record. Only complete records count.
                 if line.last() != Some(&b'\n') { break; }
-                let receipt: Receipt = serde_json::from_slice(&line).map_err(|e| format!("Invalid upload checkpoint: {e}"))?;
-                confirmed.insert(receipt);
+                let record: JournalRecord = serde_json::from_slice(&line).map_err(|e| format!("Invalid upload checkpoint: {e}"))?;
+                confirmed.insert(record.receipt);
+                if let Some(r) = record.remote {
+                    if remote.insert(record.receipt,r.clone()).is_some_and(|prev| prev != r) {
+                        return Err("Conflicting remote message acknowledgements; verify destination".into());
+                    }
+                }
                 offset += size as u64;
             }
         }
         file.set_len(offset).map_err(|e| e.to_string())?;
         file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
-        Ok(Self { confirmed, file })
+        Ok(Self { confirmed, remote, file })
     }
     fn record(&mut self, receipt: Receipt) -> Result<(), String> {
         if self.confirmed.contains(&receipt) { return Ok(()); }
-        let mut line = serde_json::to_vec(&receipt).map_err(|e| e.to_string())?;
+        self.append(receipt, None)
+    }
+    fn record_remote(&mut self, receipt: Receipt, remote: RemoteReceipt) -> Result<(), String> {
+        if let Some(previous)=self.remote.get(&receipt) {
+            if previous != &remote { return Err("Conflicting remote receipt; verify destination".into()); }
+            return Ok(());
+        }
+        self.append(receipt, Some(remote))
+    }
+    fn append(&mut self, receipt: Receipt, remote: Option<RemoteReceipt>) -> Result<(),String>{
+        let mut line = serde_json::to_vec(&JournalRecord { receipt,remote:remote.clone() }).map_err(|e| e.to_string())?;
         line.push(b'\n');
         self.file.write_all(&line).map_err(|e| e.to_string())?;
         self.file.sync_data().map_err(|e| e.to_string())?;
         self.confirmed.insert(receipt);
+        if let Some(r)=remote { self.remote.insert(receipt,r); }
         Ok(())
     }
 }
@@ -171,6 +196,26 @@ fn artifacts(s: &Settings, dir: &Path, source: &Source, index: usize, tx: &Sende
     Ok(artifacts)
 }
 
+fn stage_catalog(s:&Settings,to:&Destination,source:&Source,index:usize,prepared:&[Artifact],journal:&Journal,tx:&Sender<Event>,ctx:&egui::Context) {
+    if !s.replay_catalog { return; }
+    let mut variants=Vec::new();
+    let mut missing=0;
+    for (variant,artifact) in prepared.iter().enumerate() {
+        if !catalog::audio_name(&filename(&artifact.path)) || part_count(artifact.stamp.bytes,limit(s)) != 1 || !artifact.path.is_file() { continue; }
+        let receipt=Receipt{source:index,variant,part:1};
+        if let Some(r)=journal.remote.get(&receipt).filter(|r| r.valid(to) && r.file==filename(&artifact.path) && r.bytes==artifact.stamp.bytes) {
+            if artifact.stamp.check(&artifact.path).is_ok() { variants.push((artifact.path.clone(),r.clone())); }
+        } else { missing+=1; }
+    }
+    if missing>0 { worker::log(tx,ctx,format!("Replay catalog: {missing} audio file(s) have no exact server ID receipt; scan the source to index them (ForumClone 0.3.6+ required for automatic capture).\n")); }
+    if !variants.is_empty() {
+        match catalog::stage_uploads(s,to,&variants,&source.path,prepared.len()>1,tx,ctx) {
+            Ok(n)=>worker::log(tx,ctx,format!("Replay catalog: {n} confirmed audio variant(s) saved locally, ready to publish.\n")),
+            Err(e)=>worker::log(tx,ctx,format!("Replay catalog staging failed: {e}. Audio uploads remain confirmed; scan the source later.\n")),
+        }
+    }
+}
+
 fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
     let s = &job.settings;
     // Bounded batches give same-session queries a chance between uploads, without
@@ -218,12 +263,17 @@ fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut 
             if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; batch.clear(); names.clear(); }
             // Retain the small prepared manifest across interruptions but release large files once all variants are confirmed.
             let prepared: Vec<Artifact> = read_json(&dir.join(format!("music-{index}")).join("prepared.json"))?;
+            stage_catalog(s,to,source,index,&prepared,journal,tx,ctx);
             let _ = tx.send(Event::MusicConfirmed(source.path.to_string_lossy().into_owned()));
             ctx.request_repaint();
             for artifact in prepared { let _ = fs::remove_file(artifact.path); }
         }
     }
     if !batch.is_empty() { send_batch(s, to, &batch, journal, tx, ctx, stop)?; }
+    for (index,source) in plan.sources.iter().enumerate().filter(|(_,source)| !source.music && catalog::audio_name(&filename(&source.path))) {
+        let artifact=Artifact{path:source.path.clone(),stamp:source.stamp.clone()};
+        stage_catalog(s,to,source,index,&[artifact],journal,tx,ctx);
+    }
     Ok(())
 }
 fn send_batch(s: &Settings, to: &Destination, batch: &[Item], journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
@@ -235,19 +285,23 @@ fn send_batch(s: &Settings, to: &Destination, batch: &[Item], journal: &mut Jour
         let items = &batch[offset..offset+paths.len()];
         offset += paths.len();
         let mut expected = BTreeMap::<String, Receipt>::new();
+        let mut expected_bytes = BTreeMap::<String,u64>::new();
         for item in items {
             item.artifact.stamp.check(&item.artifact.path)?;
             for part in 1..=item.parts(s) {
-                if expected.insert(item.name(s, part), item.receipt(part)).is_some() { return Err("Ambiguous filenames in upload batch".into()); }
+                let name=item.name(s,part);
+                if expected.insert(name.clone(), item.receipt(part)).is_some() { return Err("Ambiguous filenames in upload batch".into()); }
+                let offset=(part-1).saturating_mul(limit(s));
+                expected_bytes.insert(name,(item.artifact.stamp.bytes-offset).min(limit(s)));
             }
         }
         let total = items.iter().map(|i| i.artifact.stamp.bytes).sum();
-        send(s, to, paths, total, false, &expected, journal, tx, ctx, stop)?;
+        send(s, to, paths, total, false, &expected, &expected_bytes, journal, tx, ctx, stop)?;
     }
     Ok(())
 }
 
-fn send(s: &Settings, to: &Destination, paths: &[PathBuf], total: u64, document: bool, expected: &BTreeMap<String, Receipt>, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
+fn send(s: &Settings, to: &Destination, paths: &[PathBuf], total: u64, document: bool, expected: &BTreeMap<String, Receipt>, expected_bytes: &BTreeMap<String,u64>, journal: &mut Journal, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(), String> {
     pause(stop)?;
     let _ = tx.send(Event::Batch { total });
     let mut c = worker::tdl(s)?;
@@ -263,7 +317,13 @@ fn send(s: &Settings, to: &Destination, paths: &[PathBuf], total: u64, document:
     }
     let result = worker::transfer(s, &mut c, tx, ctx, stop, &mut |name| {
         if s.use_forumclone {
-            if let Some(receipt) = expected.get(name) { journal.record(*receipt)?; }
+            if let Some(line)=name.strip_prefix('\u{2}') {
+                if let Some(remote)=catalog::parse_receipt(line) {
+                    if let Some(receipt)=expected.get(&remote.file).filter(|_| remote.valid(to) && expected_bytes.get(&remote.file)==Some(&remote.bytes)) {
+                        journal.record_remote(*receipt,remote)?;
+                    }
+                }
+            } else if let Some(receipt) = expected.get(name) { journal.record(*receipt)?; }
         }
         Ok(())
     });
@@ -314,9 +374,10 @@ fn resume_parts(s: &Settings, to: &Destination, dir: &Path, item: &Item, journal
         out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
         item.artifact.stamp.check(&item.artifact.path)?;
+        let expected_bytes = BTreeMap::from([(name.clone(),size)]);
         let expected = BTreeMap::from([(name, receipt)]);
         // Force binary document and keep the exact ForumClone suffix; it is <= split limit.
-        send(s, to, &[path], size, true, &expected, journal, tx, ctx, stop)?;
+        send(s, to, &[path], size, true, &expected, &expected_bytes, journal, tx, ctx, stop)?;
     }
     let _ = fs::remove_dir_all(staging);
     Ok(())
@@ -338,6 +399,28 @@ mod tests {
         j.record(Receipt { part: 8, ..receipt }).unwrap();
         drop(j);
         assert_eq!(Journal::open(&path).unwrap().confirmed.len(), 2);
+    }
+    #[test]
+    fn legacy_checkpoint_and_exact_remote_receipt_coexist() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let receipt = Receipt { source: 0, variant: 0, part: 1 };
+        fs::write(&path, format!("{}\n", serde_json::to_string(&receipt).unwrap())).unwrap();
+        let remote = RemoteReceipt { peer: "channel".into(), chat: 12345, topic: 42, message: 100,
+            file: "Song.flac".into(), bytes: 42, document: 98765 };
+        {
+            let mut j = Journal::open(&path).unwrap();
+            assert!(j.confirmed.contains(&receipt));
+            assert!(j.remote.is_empty());
+            j.record_remote(receipt, remote.clone()).unwrap();
+            j.record(receipt).unwrap();
+        }
+        let mut j = Journal::open(&path).unwrap();
+        assert_eq!(j.remote.get(&receipt), Some(&remote));
+        assert_eq!(j.confirmed.len(), 1);
+        let mut conflicting = remote.clone();
+        conflicting.message += 1;
+        assert!(j.record_remote(receipt, conflicting).is_err());
     }
     #[test]
     fn split_names_match_forumclone_and_skip_confirmed_parts() {

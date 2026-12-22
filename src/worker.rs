@@ -225,6 +225,10 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
                                 || line.contains("Plan:") || line.trim_start().starts_with("Destination:") {
                                 activity.store(true, Ordering::Relaxed);
                             }
+                            if line.trim_start().starts_with("ReplayReceiptV1 ") {
+                                activity.store(true, Ordering::Relaxed);
+                                let _ = confirmed.send(format!("\u{2}{}", line.trim()));
+                            }
                             if parse_topic_confirmation(line).is_some() {
                                 activity.store(true, Ordering::Relaxed);
                                 let _ = confirmed.send(format!("\u{1}{}", line.trim()));
@@ -385,6 +389,9 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
                 }
                 Action::Enrich { file, folder } => crate::music::export(s, file, folder, tx, ctx)?,
                 Action::EnrichInPlace { file } => crate::music::enrich_in_place(s, file, tx, ctx)?,
+                Action::CatalogScan { from, selected, full } => crate::catalog::scan(s, from, selected, *full, tx, ctx, cancel)?,
+                Action::CatalogPublish { to } => crate::catalog::publish(s, to, tx, ctx, cancel)?,
+
                 Action::Download { export, folder, .. } => {
                     if export.messages.is_empty() { return Err("Empty download".into()); }
                     fs::create_dir_all(folder).map_err(|e| e.to_string())?;
@@ -604,7 +611,7 @@ fn connection_error(error: &str) -> String {
 
 // Read-only queries wait for the namespace, not the entire queue. A second authenticated
 // namespace can use a separate Bolt database and query concurrently.
-fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
+pub(crate) fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &eframe::egui::Context,
     cancel: &AtomicBool, capture_json: bool) -> Result<Vec<u8>, String>
 {
     let _permit = crate::session::acquire(&s.namespace, true, cancel, || {

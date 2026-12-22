@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 const USER_AGENT: &str = concat!("Enricher/", env!("CARGO_PKG_VERSION"), " (https://github.com/stranno/Enricher)");
 const MAX_JSON: u64 = 4 * 1024 * 1024;
 const MAX_ART: u64 = 8 * 1024 * 1024;
-type Tags = BTreeMap<String, String>;
+pub(crate) type Tags = BTreeMap<String, String>;
 
 fn nonempty(v: &Value) -> Option<&str> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty())
@@ -51,23 +51,23 @@ fn title_from_filename(file: &Path, tags: &mut Tags) {
     }
 }
 
-fn audio_stream(meta: &Value) -> Result<&Value, String> {
+pub(crate) fn audio_stream(meta: &Value) -> Result<&Value, String> {
     meta["streams"].as_array().and_then(|a| a.iter().find(|x| x["codec_type"] == "audio"))
         .ok_or_else(|| "No audio stream".to_owned())
 }
-fn art_index(meta: &Value) -> Option<i64> {
+pub(crate) fn art_index(meta: &Value) -> Option<i64> {
     meta["streams"].as_array()?.iter()
         .find(|x| x["codec_type"] == "video" && x["disposition"]["attached_pic"] == 1)?
         ["index"].as_i64()
 }
-fn duration(meta: &Value) -> Option<f64> {
+pub(crate) fn duration(meta: &Value) -> Option<f64> {
     fn number(v: &Value) -> Option<f64> {
         v.as_f64().or_else(|| v.as_str()?.parse().ok()).filter(|x| x.is_finite() && *x > 0.0)
     }
     number(&meta["format"]["duration"]).or_else(|| number(&audio_stream(meta).ok()?["duration"]))
 }
 
-fn read_tags(meta: &Value) -> Tags {
+pub(crate) fn read_tags(meta: &Value) -> Tags {
     let mut out = Tags::new();
     let audio_tags = audio_stream(meta).ok().and_then(|a| a["tags"].as_object());
     for object in [meta["format"]["tags"].as_object(), audio_tags].into_iter().flatten() {
@@ -107,7 +107,7 @@ fn has_lyrics(tags: &Tags) -> bool {
     })
 }
 
-fn recording_id(file: &Path, tags: &Tags) -> Result<String, String> {
+pub(crate) fn recording_id(file: &Path, tags: &Tags) -> Result<String, String> {
     if let Some(id) = tag(tags, "replay_recording_id") {
         if id.len() == 71 && id.starts_with("sha256:") && id[7..].bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(id.to_ascii_lowercase());
@@ -633,6 +633,8 @@ fn convert_variant(s: &Settings, file: &Path, output: &Path, scratch: &Path, tx:
     let mut tags = read_tags(&meta);
     let art = art_index(&meta);
     clear_gain(&mut tags);
+    let id = recording_id(file, &tags)?;
+    tags.insert("replay_recording_id".into(), id);
     copy_tagged(s, &raw, file, art, None, &tags, output, scratch, tx, ctx)?;
     validate(s, &meta, output, "mp3", art.is_some(), &tags)?;
     Ok(())

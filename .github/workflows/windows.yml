@@ -27,6 +27,8 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/enricher.exe dist/Enricher.exe
           Copy-Item docs/README.md dist/README.md
+          Copy-Item docs/REPLAY-CATALOG.md dist/REPLAY-CATALOG.md
+          Copy-Item docs/replay-catalog-v1.example.json dist/replay-catalog-v1.example.json
           Copy-Item CHANGELOG.md dist/CHANGELOG.md
           Copy-Item assets/FONT-LICENSE.txt dist/FONT-LICENSE.txt
           Compress-Archive -Path dist/* -DestinationPath Enricher-windows-x64.zip

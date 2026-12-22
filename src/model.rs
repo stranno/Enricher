@@ -25,6 +25,7 @@ pub struct Settings {
     pub query_secs: u32,
     pub tdl_debug: bool,
     pub auto_music: bool,
+    pub replay_catalog: bool,
     pub online_tags: bool,
     pub online_art: bool,
     pub online_lyrics: bool,
@@ -41,7 +42,7 @@ impl Default for Settings {
             flame: "flame.exe".into(), threads: 4, parallel: 1,
             split_size: 4, bitrate: 128, use_forumclone: true, recent_limit: 200,
             ntp: String::new(), clock_fallback: true, reconnect_secs: 60, query_secs: 180, tdl_debug: false,
-            auto_music: true, online_tags: true, online_art: true, online_lyrics: true,
+            auto_music: true, replay_catalog: true, online_tags: true, online_art: true, online_lyrics: true,
             replay_gain: true, recursive: true, auto_browse: true,
         }
     }
@@ -127,11 +128,13 @@ pub enum Action {
     Forward { from: Destination, to: Destination },
     CopyRemote { export: Export, from: Destination, to: Destination },
     CreateTopic { to: Destination },
+    CatalogScan { from: Destination, selected: Vec<i64>, #[serde(default)] full: bool },
+    CatalogPublish { to: Destination },
     CopyLocal { files: Vec<PathBuf>, folder: PathBuf },
 }
 impl Action {
     pub fn is_transfer(&self) -> bool {
-        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::ConvertUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. } | Self::CopyRemote { .. } | Self::CreateTopic { .. })
+        matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::ConvertUpload { .. } | Self::FolderUpload { .. } | Self::FolderTopics { .. } | Self::Download { .. } | Self::Forward { .. } | Self::CopyRemote { .. } | Self::CreateTopic { .. } | Self::CatalogScan { .. } | Self::CatalogPublish { .. })
     }
     pub fn is_checkpointed_upload(&self) -> bool {
         matches!(self, Self::Upload { .. } | Self::MusicUpload { .. } | Self::ConvertUpload { .. } | Self::FolderUpload { .. })
@@ -140,7 +143,7 @@ impl Action {
         match self {
             Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::ConvertUpload { to, .. } | Self::FolderUpload { to, .. }
             | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
-            | Self::CreateTopic { to } => Some(to),
+            | Self::CreateTopic { to } | Self::CatalogPublish { to } => Some(to),
             _ => None,
         }
     }
@@ -148,7 +151,7 @@ impl Action {
         match self {
             Self::Upload { to, .. } | Self::MusicUpload { to, .. } | Self::ConvertUpload { to, .. } | Self::FolderUpload { to, .. }
             | Self::FolderTopics { to, .. } | Self::Forward { to, .. } | Self::CopyRemote { to, .. }
-            | Self::CreateTopic { to } => Some(to),
+            | Self::CreateTopic { to } | Self::CatalogPublish { to } => Some(to),
             _ => None,
         }
     }
@@ -167,6 +170,8 @@ impl Action {
             Self::Forward { from, to } => format!("Copy media · {} → {}", from.label, to.label),
             Self::CopyRemote { export, from, to } => format!("Copy {} messages · {} → {}", export.messages.len(), from.label, to.label),
             Self::CreateTopic { to } => format!("Create topic · {}", to.label),
+            Self::CatalogScan { from, selected, .. } => format!("Replay catalog scan · {} · {}", from.label, if selected.is_empty() { "source".into() } else { format!("{} selected", selected.len()) }),
+            Self::CatalogPublish { to } => format!("Publish Replay catalog → {}", to.label),
             Self::CopyLocal { files, folder } => format!("Copy {} local files → {}", files.len(), folder.display()),
         }
     }

@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.5, experimental)
+## Current version (0.1.6, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -11,9 +11,11 @@ A lightweight native desktop workspace for organizing personal Telegram media li
 - TDL uploads or ForumClone uploads with native binary splitting, configurable thread count and concurrency.
 - Remote-to-remote copying of selected messages with current TDL forwarding, or an entire channel/topic to a forum topic using ForumClone's incremental checkpoint. Queued topic creation resolves the exact topic ID before dependent transfers.
 - Automatic music uploads: FLAC is copied with tags without re-encoding, plus a FLAME MP3 variant (default 128 kbps); existing MP3 is tag-enriched without re-encoding. Other formats are sent unchanged. Both variants are validated before uploading.
-- Missing metadata, official genres, cover and lyrics are searched conservatively using MusicBrainz, Cover Art Archive and LRCLIB. Existing metadata, artwork and lyrics take precedence. Track ReplayGain/peak are measured separately for each variant, with no sample normalization. A shared `replay_recording_id` identifies generated pairs for future Replay integration.
+- Missing metadata, official genres, cover and lyrics are searched conservatively using MusicBrainz, Cover Art Archive and LRCLIB. Existing metadata, artwork and lyrics take precedence. Track ReplayGain/peak are measured separately for each variant, with no sample normalization. A shared `replay_recording_id` identifies generated pairs for Replay catalog integration.
 - FFprobe inspection reports, local export of enriched copies, and manual MP3-only conversion. Originals are never modified.
 - Activity panel, per-file/batch ForumClone upload progress, average speed/ETA, tool checks, configurable NTP and read timeouts, and cancellable read-only requests.
+
+- Replay catalog v1: collect metadata from confirmed local audio uploads, scan selected existing music sources, and publish compressed incremental catalogs with shared cover art and variant identities. No extra per-track documents or Saved Messages traffic. Replay's Android importer is a separate update.
 
 ## Download and setup
 
@@ -21,7 +23,7 @@ Download the Windows x64 ZIP from GitHub Actions (or Releases for tagged version
 
 Install the external command-line tools separately, using their original distribution:
 - [TDL](https://github.com/iyear/tdl): log in outside Enricher with the appropriate namespace. Enricher does not collect credentials.
-- [ForumClone](https://github.com/stranno/tdl-forumclone) **v0.3.5 or later**, already installed as a TDL extension. Required for automatic binary splitting, whole-location remote copies and topic creation. Selected-message remote copying also requires a TDL version supporting `forward --from --to --mode clone --single --continue`.
+- [ForumClone](https://github.com/stranno/tdl-forumclone) **v0.3.5 or later** (v0.3.6+ for automatic Replay catalog capture), already installed as a TDL extension. Required for automatic binary splitting, whole-location remote copies and topic creation. Selected-message remote copying also requires a TDL version supporting `forward --from --to --mode clone --single --continue`.
 - [FFmpeg and FFprobe](https://ffmpeg.org/): required for media inspection/conversion.
 - [FLAME](https://github.com/stranno/flame): use your Windows command-line encoder built from this fork; its executable may have a different name.
 
@@ -42,6 +44,36 @@ Click **Check tools**, then **Connect / refresh chats**. Start with a private te
 9. Select a forum group/topic and press **F7** or **New topic** to queue the creation of a topic (reuse exact names). The pending topic becomes a selectable destination immediately. Later jobs receive its actual ID only after the creation confirmation. F7 in a local tab creates a directory; F2 renames a selected local item, without replacing an existing target. F9 toggles the queue.
 
 **Start queue** starts queued transfers and conversions. **Pause after job** lets the active job finish. **Pause transfer now** terminates only the active transfer's own process tree and keeps its job in the queue. **Resume…** requires a destination check, then continues the queue. **Cancel** on a paused job removes its local checkpoint after confirmation, but never deletes messages already sent. Local music preparation may finish before a pause takes effect. An uncertain transfer blocks the queue until it is resumed or removed.
+
+### Replay catalog
+
+Use **Replay catalog…** on an individual channel or forum topic. New audio
+uploads collect metadata locally when **Collect Replay catalog metadata for
+confirmed audio uploads** is enabled and ForumClone 0.3.6+ supplies the
+server receipts. No additional downloads or automatic catalog publications
+are needed for those tracks.
+
+For music that already exists in Telegram, use **Scan source incrementally**
+(or select specific audio messages). A first scan downloads unmatched audio
+temporarily; later scans skip known document IDs. **Verify all source
+messages** checks for changes without re-downloading unchanged audio.
+Choose **Publish pending catalog** in the same source to upload compact
+metadata batches, not audio. Each batch contains up to 128 entries and
+8 MiB of uncompressed JSON, with shared JPEG artwork. This is a manual
+publication, and old batches are not automatically deleted. These documents
+expose the embedded tags, lyrics and art to the members of that source.
+Catalog analysis accepts unsplit audio documents up to 512 MiB; basic
+groups are not supported. Select General explicitly in forums.
+
+Existing source scans do not fetch external lyrics or other metadata or
+measure missing gain; use the normal enrichment pipeline for new music.
+Scanning uses TDL's single-document download and `--restart`; do not
+run another TDL download in the same namespace during a scan.
+
+The [Replay catalog protocol](REPLAY-CATALOG.md) describes the format in
+the distribution (in the repository, see
+[`docs/REPLAY-CATALOG.md`](https://github.com/stranno/Enricher/blob/main/docs/REPLAY-CATALOG.md)).
+Replay 0.6 must import this protocol separately.
 
 ### Refresh Telegram while transferring
 

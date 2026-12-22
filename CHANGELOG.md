@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.6
+
+- Generate Replay catalog v1 from exact confirmed Telegram channel/topic/message receipts, sharing one recording ID across generated FLAC/MP3 variants.
+- Store pending metadata, deduplicated artwork, incremental scan cursors and publication outbox in a local SQLite database. Publish bounded gzip batches to the selected music source only.
+- Scan existing selected sources with temporary downloads; skip unchanged documents. Keep original media unchanged and preserve the native Replay metadata fallback.
+- Add an explicit Telegram catalog menu, optional automatic local capture, and a documented cross-application protocol. ForumClone 0.3.6+ supplies exact upload receipts.
+
 ## 0.1.5
 
 - Add explicit original, convert-and-transfer, and enrich-convert-and-transfer profiles; preserve the original FLAC in conversion-only mode, with no external lookups or new ReplayGain scans.

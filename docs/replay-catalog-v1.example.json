@@ -1,0 +1,54 @@
+{
+  "schema": "ReplayCatalogV1",
+  "version": 1,
+  "source": {
+    "peer": "channel",
+    "chat": 1234567890,
+    "topic": 42
+  },
+  "entries": [
+    {
+      "message": 100,
+      "document": "987654321100",
+      "file": "Example song.flac",
+      "bytes": 24000000,
+      "recording_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "duration_ms": 180000,
+      "codec": "flac",
+      "sample_rate": 44100,
+      "channels": 2,
+      "bitrate": 1066667,
+      "tags": {
+        "title": "Example song",
+        "artist": "Example artist",
+        "album": "Example album",
+        "genre": "Rock",
+        "replaygain_track_gain": "-5.0 dB",
+        "replaygain_track_peak": "0.92"
+      },
+      "embedded_art_complete": true
+    },
+    {
+      "message": 101,
+      "document": "987654321101",
+      "file": "Example song.mp3",
+      "bytes": 2880000,
+      "recording_id": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "duration_ms": 180000,
+      "codec": "mp3",
+      "sample_rate": 44100,
+      "channels": 2,
+      "bitrate": 128000,
+      "tags": {
+        "title": "Example song",
+        "artist": "Example artist",
+        "album": "Example album",
+        "genre": "Rock",
+        "replaygain_track_gain": "-5.0 dB",
+        "replaygain_track_peak": "0.92"
+      },
+      "embedded_art_complete": true
+    }
+  ],
+  "artwork": {}
+}
