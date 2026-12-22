@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.7
+
+- Restore the required `type: "message"` field in single-audio TDL download requests; TDL previously skipped these entries silently.
+- Check for the finalized temporary download and exact document size, and report missing, partial and unexpected outputs separately.
+- Log the audio message ID, filename and expected size before download. Add regression tests for the TDL request schema and completed-file checks.
+
 ## 0.1.6
 
 - Generate Replay catalog v1 from exact confirmed Telegram channel/topic/message receipts, sharing one recording ID across generated FLAC/MP3 variants.

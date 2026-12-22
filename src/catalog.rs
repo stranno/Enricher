@@ -313,22 +313,57 @@ fn fetch_export(s: &Settings, source: &Destination, low: i64, high: i64, tx: &Se
     if export.id != source.chat { return Err("Export chat ID does not match the selected source".into()); }
     Ok(export)
 }
+// TDL's JSON parser silently skips entries with no type or with a type other
+// than "message". A file and positive ID alone are not a download request.
+fn download_spec(r: &RemoteReceipt) -> Export {
+    Export {
+        id: r.chat,
+        messages: vec![RemoteFile {
+            id: r.message,
+            file: r.file.clone(),
+            other: BTreeMap::from([("type".into(), serde_json::Value::String("message".into()))]),
+        }],
+    }
+}
+
+const DOWNLOAD_NAME: &str = "replay-audio";
+
+fn completed_download(out: &Path, expected_bytes: u64) -> Result<PathBuf,String> {
+    let paths = fs::read_dir(out).map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
+    if paths.is_empty() {
+        return Err("TDL exited successfully but produced no file; the message may have been skipped or deleted. Check its availability in Telegram.".into());
+    }
+    if paths.len() != 1 {
+        return Err(format!("TDL produced {} directory entries; expected exactly one completed audio file", paths.len()));
+    }
+    // TDL first writes a .tmp file and renames it after success. Never accept
+    // a leftover temporary file (even one with the correct byte count).
+    let path=paths[0].path();
+    if paths[0].file_name().as_os_str() != std::ffi::OsStr::new(DOWNLOAD_NAME) ||
+        !paths[0].file_type().map_err(|e| e.to_string())?.is_file() {
+        return Err("TDL did not finalize the expected audio file (unexpected name, temporary file or directory)".into());
+    }
+    let bytes=fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if bytes != expected_bytes {
+        return Err(format!("Downloaded size differs from Telegram document: expected {expected_bytes} bytes, got {bytes}"));
+    }
+    Ok(path)
+}
+
 fn download_one(s: &Settings, r: &RemoteReceipt, tx: &Sender<Event>, ctx: &egui::Context, stop: &AtomicBool) -> Result<(tempfile::TempDir,PathBuf),String> {
     let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
     let out = dir.path().join("audio");
     fs::create_dir(&out).map_err(|e| e.to_string())?;
     let spec = dir.path().join("download.json");
     // TDL selects by exact chat/message ID; the remote filename is never used as a path.
-    let export = Export { id:r.chat,messages:vec![RemoteFile { id:r.message,file:r.file.clone(),other:BTreeMap::new() }] };
-    fs::write(&spec,serde_json::to_vec(&export).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    fs::write(&spec,serde_json::to_vec(&download_spec(r)).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let mut cmd=worker::tdl(s)?;
-    cmd.args(["dl","-f"]).arg(&spec).arg("-d").arg(&out).args(["--template","replay-audio","--restart"]);
+    cmd.args(["dl","-f"]).arg(&spec).arg("-d").arg(&out).args(["--template",DOWNLOAD_NAME,"--restart"]);
     worker::transfer_args(&mut cmd,s);
+    worker::log(tx,ctx,format!("Replay catalog: downloading #{} · {} · {}\n",r.message,r.file,crate::model::bytes(r.bytes)));
     worker::transfer(s,&mut cmd,tx,ctx,stop,&mut |_| Ok(()))?;
-    let paths = fs::read_dir(&out).map_err(|e| e.to_string())?.collect::<Result<Vec<_>,_>>().map_err(|e| e.to_string())?;
-    if paths.len()!=1 || !paths[0].file_type().map_err(|e| e.to_string())?.is_file(){ return Err("TDL did not produce exactly one audio file".into()); }
-    let file=paths[0].path();
-    if fs::metadata(&file).map_err(|e| e.to_string())?.len()!=r.bytes { return Err("Downloaded size differs from Telegram document".into()); }
+    let file=completed_download(&out,r.bytes)?;
     Ok((dir,file))
 }
 
@@ -476,6 +511,29 @@ mod tests {
     fn dest()->Destination{Destination{chat:1234567890,topic:Some(42),label:"Music".into(),pending_title:None}}
     fn remote(message:i64)->RemoteReceipt{RemoteReceipt{peer:"channel".into(),chat:1234567890,topic:42,message,file:"Song.flac".into(),bytes:1000,document:9876543210}}
     fn row(r:&RemoteReceipt)->Entry{Entry{message:r.message,document:Some(r.document.to_string()),file:r.file.clone(),bytes:r.bytes,recording_id:Some(format!("sha256:{}","a".repeat(64))),duration_ms:180000,codec:"flac".into(),sample_rate:44100,channels:2,bitrate:900000,tags:BTreeMap::from([("title".into(),"Álbum".into())]),artwork:None,embedded_art_complete:true}}
+    #[test] fn download_request_matches_tdl_message_schema(){
+        let r=remote(7);
+        let value=serde_json::to_value(download_spec(&r)).unwrap();
+        assert_eq!(value,serde_json::json!({
+            "id":1234567890i64,"messages":[{"id":7,"file":"Song.flac","type":"message"}]
+        }));
+    }
+    #[test] fn download_requires_finalized_exact_size_file(){
+        let dir=tempfile::tempdir().unwrap();
+        let out=dir.path();
+        assert!(completed_download(out,3).unwrap_err().contains("no file"));
+        let partial=out.join(format!("{DOWNLOAD_NAME}.tmp"));
+        fs::write(&partial,b"abc").unwrap();
+        assert!(completed_download(out,3).unwrap_err().contains("finalize"));
+        fs::remove_file(partial).unwrap();
+        let final_file=out.join(DOWNLOAD_NAME);
+        fs::write(&final_file,b"ab").unwrap();
+        assert!(completed_download(out,3).unwrap_err().contains("expected 3 bytes, got 2"));
+        fs::write(&final_file,b"abc").unwrap();
+        assert_eq!(completed_download(out,3).unwrap(),final_file);
+        fs::write(out.join("extra"),b"abc").unwrap();
+        assert!(completed_download(out,3).unwrap_err().contains("2 directory entries"));
+    }
     #[test] fn exact_ids_and_incremental_publication(){
         let dir=tempfile::tempdir().unwrap();let mut db=Catalog::at(&dir.path().join("db")).unwrap();
         let r=remote(7);let d=dest();assert!(r.valid(&d));let mut wrong=r.clone();wrong.topic=1;assert!(!wrong.valid(&d));
