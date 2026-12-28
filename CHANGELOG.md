@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.10
+
+- Add an optional persisted Windows notification-area minimize mode, accessible during transfers, with click-to-restore and a native context menu.
+- Keep the minimized window alive for queue updates; remove its taskbar registration only after successful icon creation, recover the icon after Explorer restarts, and route tray Exit through normal close handling.
+
 ## 0.1.9
 
 - Remove continuously animated busy indicators; batch background GUI updates at 5 Hz, reduce minimized polling, and keep completion/input responsive.

@@ -2,6 +2,8 @@
 
 mod activity;
 mod perf;
+#[cfg(windows)]
+mod tray;
 mod model;
 mod music;
 mod catalog;
@@ -352,6 +354,8 @@ struct App {
     running: bool,
     log: activity::ActivityLog,
     perf: perf::Monitor,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
     notice: String,
     settings_open: bool,
     draft: Settings,
@@ -396,7 +400,12 @@ impl App {
         let draft = state.settings.clone();
         let (tx, rx) = mpsc::channel();
         let (read_tx, read_rx) = mpsc::channel();
-        Self { store, state, local_tabs, local_active: 0, remote_tabs,
+        #[cfg(windows)]
+        let tray = tray::Tray::new(cc, state.minimize_to_tray);
+        Self {
+            #[cfg(windows)]
+            tray,
+            store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
             cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, catalog_progress: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: activity::ActivityLog::default(), perf: perf::Monitor::default(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
@@ -681,6 +690,27 @@ impl App {
                 if ui.button(if self.perf.recording { "DBG (REC)" } else { "DBG" }).clicked() {
                     self.perf.open = !self.perf.open;
                 }
+                #[cfg(windows)]
+                ui.menu_button("Window", |ui| {
+                    let available = self.tray.is_some();
+                    let previous = self.state.minimize_to_tray;
+                    let mut enabled = previous;
+                    if ui.add_enabled(available, egui::Checkbox::new(&mut enabled, "Minimize to tray")).changed() {
+                        self.state.minimize_to_tray = enabled;
+                        if self.persist() {
+                            if let Some(tray) = &self.tray { tray.set_enabled(enabled); }
+                        } else {
+                            self.state.minimize_to_tray = previous;
+                        }
+                    }
+                    if !available {
+                        ui.small("Notification area unavailable; standard minimization remains active.");
+                    }
+                    if ui.button("Minimize now").clicked() {
+                        ui.close_menu();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                });
                 if self.read_active.is_some() {
                     ui.label(if self.read_waiting { "Query waiting for current batch" } else { "Reading Telegram" });
                 }

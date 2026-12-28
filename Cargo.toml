@@ -1,6 +1,6 @@
 [package]
 name = "enricher"
-version = "0.1.9"
+version = "0.1.10"
 edition = "2021"
 description = "Desktop workspace for personal Telegram media libraries"
 
@@ -16,6 +16,9 @@ sha2 = "0.10"
 flate2 = "1"
 base64 = "0.22"
 rusqlite = { version = "0.32", features = ["bundled"] }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
 
 [profile.release]
 opt-level = 3

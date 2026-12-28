@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.9, experimental)
+## Current version (0.1.10, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -97,6 +97,22 @@ tdl -n enricher-read --ntp pool.ntp.org login -T qr
 ```
 
 Then enter `enricher-read` in **Settings → Read namespace (optional)**. Leave the main namespace unchanged. This optional login is used only for queries. Do not copy a session database or use a different account: Enricher does not compare the accounts automatically. The configured transfer concurrency still applies to files inside each transfer batch.
+
+### Minimize to the notification area (Windows)
+
+In the toolbar, select **Window → Minimize to tray**. The preference is off
+by default and is saved independently of transfer settings. Minimize normally
+or use **Window → Minimize now**. The Windows notification icon appears only
+while minimized; the taskbar button is removed only after the icon is
+registered. Click the icon to restore the window, or right-click for **Open
+Enricher** and **Exit**. The usual close confirmation/protection remains in
+effect, including for Exit from the tray.
+
+This keeps the native window minimized rather than hiding or destroying it,
+so the existing minimized queue processing and completion callbacks remain
+active. If the tray/shell cannot be registered, normal minimization remains
+available. Explorer restarts trigger icon recovery. The tray uses native
+Windows APIs, without another rendering loop or a tray worker thread.
 
 ### UI performance diagnostics
 

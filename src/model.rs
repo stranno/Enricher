@@ -230,12 +230,13 @@ pub struct State {
     pub panes: [Vec<BrowserTab>; 2],
     pub pane_active: [usize; 2],
     pub classic: bool,
+    pub minimize_to_tray: bool,
 }
 impl Default for State {
     fn default() -> Self {
         Self { settings: Settings::default(), jobs: vec![], next_id: 1,
             local_paths: vec![std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))],
-            local_expanded: vec![], remote_locations: vec![], panes: [vec![], vec![]], pane_active: [0, 0], classic: true }
+            local_expanded: vec![], remote_locations: vec![], panes: [vec![], vec![]], pane_active: [0, 0], classic: true, minimize_to_tray: false }
     }
 }
 
@@ -371,6 +372,15 @@ mod classic_migration_tests {
         assert_eq!(serde_json::to_value(decoded).unwrap(), serde_json::to_value((&action, &settings)).unwrap());
         let state: State = serde_json::from_str("{}").unwrap();
         assert!(state.classic);
+        assert!(!state.minimize_to_tray);
         assert!(state.settings.ntp.is_empty());
+    }
+
+    #[test]
+    fn tray_preference_round_trips() {
+        let mut state = State::default();
+        state.minimize_to_tray = true;
+        let restored: State = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+        assert!(restored.minimize_to_tray);
     }
 }
