@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.9
+
+- Remove continuously animated busy indicators; batch background GUI updates at 5 Hz, reduce minimized polling, and keep completion/input responsive.
+- Virtualize the Activity log with fixed-height rows and stable horizontal scrolling, while preserving the original bounded text for Copy and all transfer acknowledgements.
+- Add opt-in UI performance recording and copyable two-second samples, including callback rate, timing percentiles, worker/log activity, window state, and Windows process CPU/memory.
+- Notify Telegram of Windows build/release outcomes when the notification secrets are configured; notification delivery cannot fail a build.
+- Add regression tests for wake scheduling, background notifications and Unicode log retention.
+
 ## 0.1.8
 
 - Supervise read-only Replay catalog downloads with a 60-second first-byte and inactivity timeout, a private process tree, and at most two retries in fresh temporary directories.

@@ -53,3 +53,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "${{ github.ref_name }}" Enricher-windows-x64.zip --repo "${{ github.repository }}" --generate-notes --verify-tag
+
+  notify:
+    needs: [build, release]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    permissions: {}
+    steps:
+      - name: Notify Telegram
+        shell: bash
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          RELEASE_RESULT: ${{ needs.release.result }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+            echo "Telegram notifications are not configured."
+            exit 0
+          fi
+          result="success"
+          if [ "$BUILD_RESULT" = "failure" ] || [ "$RELEASE_RESULT" = "failure" ]; then
+            result="failure"
+          elif [ "$BUILD_RESULT" = "cancelled" ] || [ "$RELEASE_RESULT" = "cancelled" ]; then
+            result="cancelled"
+          elif [ "$BUILD_RESULT" != "success" ]; then
+            result="$BUILD_RESULT"
+          fi
+          message="$(printf '%s\nPlatform: Windows x64\nResult: %s\nBuild: %s | Release: %s\n%s/%s/actions/runs/%s' "$GITHUB_REPOSITORY" "$result" "$BUILD_RESULT" "$RELEASE_RESULT" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")"
+          if ! curl --silent --fail --max-time 15 --request POST \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text=$message" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" >/dev/null 2>&1; then
+            echo "::warning::Telegram notification delivery failed."
+          fi

@@ -507,11 +507,11 @@ fn report(file: &Path, detail: String, variants: usize, tx: &Sender<Event>, ctx:
     let detail = detail.chars().take(4000).collect::<String>();
     log(tx, ctx, format!("Music summary: {} · {detail} · {variants} validated variant(s)\n", filename(file)));
     let _ = tx.send(Event::MusicReport(MusicReport { source: file.to_string_lossy().into_owned(), detail, variants, confirmed: false }));
-    ctx.request_repaint();
+    crate::perf::background_notification(ctx);
 }
 fn confirmed(file: &Path, tx: &Sender<Event>, ctx: &egui::Context) {
     let _ = tx.send(Event::MusicConfirmed(file.to_string_lossy().into_owned()));
-    ctx.request_repaint();
+    crate::perf::background_notification(ctx);
 }
 fn companion_name(file: &Path) -> Result<std::ffi::OsString, String> {
     let mut name = file.file_stem().ok_or("Missing file stem")?.to_os_string();

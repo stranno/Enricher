@@ -416,7 +416,7 @@ impl ScanStats {
     }
     fn update(&self, started: Instant, tx: &Sender<Event>, ctx: &egui::Context) {
         let _ = tx.send(Event::CatalogProgress { processed: self.processed(), total: self.total, detail: self.text(started) });
-        ctx.request_repaint();
+        crate::perf::background_notification(ctx);
     }
 }
 

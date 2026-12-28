@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod activity;
+mod perf;
 mod model;
 mod music;
 mod catalog;
@@ -348,7 +350,8 @@ struct App {
     stopping_transfer: bool,
     progress: TransferProgress,
     running: bool,
-    log: String,
+    log: activity::ActivityLog,
+    perf: perf::Monitor,
     notice: String,
     settings_open: bool,
     draft: Settings,
@@ -395,7 +398,7 @@ impl App {
         let (read_tx, read_rx) = mpsc::channel();
         Self { store, state, local_tabs, local_active: 0, remote_tabs,
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
-            cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, catalog_progress: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: String::new(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
+            cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, catalog_progress: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: activity::ActivityLog::default(), perf: perf::Monitor::default(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
     }
 
@@ -414,13 +417,8 @@ impl App {
     }
 
     fn append_log(&mut self, message: &str) {
-        self.log.push_str(message);
-        const LIMIT: usize = 96 * 1024;
-        if self.log.len() > LIMIT {
-            let mut start = self.log.len() - LIMIT;
-            while !self.log.is_char_boundary(start) { start += 1; }
-            self.log.drain(..start);
-        }
+        self.perf.log_append(message.len());
+        self.log.append(message);
     }
 
     fn start_work(&mut self, ctx: &egui::Context, mut work: Work, label: String, id: Option<u64>) {
@@ -469,7 +467,8 @@ impl App {
         self.persist();
     }
 
-    fn handle_events(&mut self, ctx: &egui::Context) {
+    fn handle_events(&mut self) -> bool {
+        let mut received = 0;
         // Interleave channels so a high-volume upload log cannot starve navigation.
         for i in 0..512 {
             let next = if i % 2 == 0 {
@@ -478,6 +477,8 @@ impl App {
                 self.rx.try_recv().map(|e| (false, e)).or_else(|_| self.read_rx.try_recv().map(|e| (true, e)))
             };
             let (read, event) = match next { Ok(e) => e, Err(_) => break };
+            received += 1;
+            self.perf.event();
             match event {
                 Event::Log(line) => self.append_log(&line),
                 Event::Batch { total } => self.progress = TransferProgress { total, ..TransferProgress::default() },
@@ -619,9 +620,9 @@ impl App {
                 }
             }
         }
-        if self.busy() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
+        // The timer is scheduled after tick_queue, including newly started work.
+        // If a capped drain leaves a backlog, keep polling even after Done.
+        received == 512
     }
 
     fn tick_queue(&mut self, ctx: &egui::Context) {
@@ -677,6 +678,9 @@ impl App {
                     self.start_work(ctx, Work::Tools(self.state.settings.clone()), "Checking tools".into(), None);
                 }
                 if ui.button("Queue [F9]").clicked() { self.queue_visible = !self.queue_visible; }
+                if ui.button(if self.perf.recording { "DBG (REC)" } else { "DBG" }).clicked() {
+                    self.perf.open = !self.perf.open;
+                }
                 if self.read_active.is_some() {
                     ui.label(if self.read_waiting { "Query waiting for current batch" } else { "Reading Telegram" });
                 }
@@ -685,7 +689,6 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("Session: {}", self.state.settings.namespace));
-                    if self.busy() { ui.spinner(); }
                 });
             });
         });
@@ -1331,7 +1334,7 @@ impl App {
                     if let Some(cancel) = &self.cancel { cancel.store(true, Ordering::Relaxed); }
                     self.notice = "Stopping current transfer… local music preparation may finish first; accepted sends remain on Telegram.".into();
                 }
-                if self.stopping_transfer { ui.spinner(); }
+                if self.stopping_transfer { ui.label("Stopping…"); }
                 if ui.button("Clear completed").clicked() {
                     let done = self.state.jobs.iter().filter(|j| j.status == Status::Done).map(|j| j.id).collect::<Vec<_>>();
                     self.state.jobs.retain(|j| j.status != Status::Done);
@@ -1485,7 +1488,7 @@ impl App {
                 let ui = &mut columns[1];
                 ui.horizontal(|ui| {
                     ui.strong("Activity / DBG");
-                    if ui.small_button("Copy").clicked() { ui.ctx().copy_text(self.log.clone()); }
+                    if ui.small_button("Copy").clicked() { ui.ctx().copy_text(self.log.text().to_owned()); }
                     if ui.small_button("Copy music summary").clicked() {
                         let mut report = String::new();
                         for job in &self.state.jobs {
@@ -1497,9 +1500,7 @@ impl App {
                     }
                     if ui.small_button("Clear").clicked() { self.log.clear(); }
                 });
-                egui::ScrollArea::vertical().id_salt("activity").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.label(RichText::new(&self.log).monospace().size(11.0));
-                });
+                self.log.show(ui);
             });
         });
     }
@@ -1599,8 +1600,10 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.handle_events(ctx);
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let started = Instant::now();
+        let backlog = self.handle_events();
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         if ctx.input(|i| i.viewport().close_requested()) {
             self.running = false;
             if self.busy() {
@@ -1609,6 +1612,12 @@ impl eframe::App for App {
             } else {
                 return;
             }
+        }
+        if minimized {
+            // Keep the queue alive without rebuilding invisible browser/log UI.
+            self.tick_queue(ctx);
+            self.finish_frame(ctx, frame, started, backlog, true);
+            return;
         }
         self.toolbar(ctx);
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::F9)) { self.queue_visible = !self.queue_visible; }
@@ -1649,7 +1658,20 @@ impl eframe::App for App {
         self.topic_window(ctx);
         self.local_edit_window(ctx);
         if self.settings_open { self.settings_window(ctx); }
+        self.perf.window(ctx);
         self.tick_queue(ctx);
+        self.finish_frame(ctx, frame, started, backlog, false);
+    }
+}
+
+impl App {
+    fn finish_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame, started: Instant, backlog: bool, minimized: bool) {
+        let busy = self.busy();
+        perf::schedule(ctx, busy, backlog, minimized, self.perf.recording);
+        if self.perf.recording {
+            let view = perf::ViewState::from_context(ctx, busy, self.queue_visible);
+            self.perf.frame(view, started.elapsed(), frame.info().cpu_usage, self.log.text().len());
+        }
     }
 }
 

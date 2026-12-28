@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.8, experimental)
+## Current version (0.1.9, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -97,6 +97,27 @@ tdl -n enricher-read --ntp pool.ntp.org login -T qr
 ```
 
 Then enter `enricher-read` in **Settings → Read namespace (optional)**. Leave the main namespace unchanged. This optional login is used only for queries. Do not copy a session database or use a different account: Enricher does not compare the accounts automatically. The configured transfer concurrency still applies to files inside each transfer batch.
+
+### UI performance diagnostics
+
+Enricher uses a static busy indicator and updates background progress at about
+5 Hz (1 Hz while minimized, when the platform delivers updates). Mouse and
+keyboard interactions and worker completion can still wake the UI immediately.
+Only visible Activity rows are painted; **Copy** retains the original bounded
+96 KiB log, and upload receipts are unaffected.
+
+Use **DBG → Start recording** in the top toolbar to record UI performance in
+two-second windows. Close the diagnostic window if desired; recording keeps
+running. Compare idle, active transfers, F9, restored/maximized windows and
+minimized operation, allowing several seconds per condition. Open **DBG** again
+to stop recording and **Copy report**. Starting/resetting a recording clears
+the previous samples; the last 120 completed windows are kept in memory only.
+Reports include update callbacks per second (not GPU presentation FPS), update
+and eframe CPU-time percentiles, event/log rates, app-triggered wake requests,
+window state, and Windows process CPU/working set/private commit. The
+diagnostic adds a one-second idle wake while recording; use Task Manager for
+GPU utilization and stop recording when finished. No paths, filenames, account
+details, or Telegram messages are included in this report.
 
 ### Music job summaries
 

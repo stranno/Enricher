@@ -43,7 +43,7 @@ pub fn start(work: Work, tx: Sender<Event>, ctx: eframe::egui::Context) -> Arc<A
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(work, &tx, &ctx, &token)))
             .unwrap_or_else(|_| Err("Worker stopped unexpectedly. Check results before retrying.".into()));
         let _ = tx.send(Event::Done(result));
-        ctx.request_repaint();
+        crate::perf::completion_notification(&ctx);
     });
     cancel
 }
@@ -102,7 +102,7 @@ fn tail(s: &str, max_chars: usize) -> String {
 
 pub(crate) fn log(tx: &Sender<Event>, ctx: &eframe::egui::Context, message: impl Into<String>) {
     let _ = tx.send(Event::Log(message.into()));
-    ctx.request_repaint();
+    crate::perf::background_notification(ctx);
 }
 
 pub(crate) fn streamed(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Context) -> Result<(), String> {
@@ -443,7 +443,7 @@ fn streamed_inner(c: &mut Command, tx: &Sender<Event>, ctx: &eframe::egui::Conte
                                     if last_percent != Some(percent) {
                                         last_percent = Some(percent);
                                         let _ = tx.send(Event::Encoding { name: name.clone(), current, total });
-                                        ctx.request_repaint();
+                                        crate::perf::background_notification(&ctx);
                                     }
                                     continue;
                                 }
@@ -852,7 +852,7 @@ pub(crate) fn query(c: &mut Command, s: &Settings, tx: &Sender<Event>, ctx: &efr
         log(tx, ctx, "Query queued: waiting for current TDL batch (same session)…\n");
     })?;
     let _ = tx.send(Event::ReadWaiting(false));
-    ctx.request_repaint();
+    crate::perf::background_notification(ctx);
     let hosts = clock_hosts(s);
     for (attempt, host) in hosts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) { return Err("Read-only query cancelled".into()); }

@@ -265,7 +265,7 @@ fn run_plan(job: &Job, to: &Destination, dir: &Path, plan: &Plan, journal: &mut 
             let prepared: Vec<Artifact> = read_json(&dir.join(format!("music-{index}")).join("prepared.json"))?;
             stage_catalog(s,to,source,index,&prepared,journal,tx,ctx);
             let _ = tx.send(Event::MusicConfirmed(source.path.to_string_lossy().into_owned()));
-            ctx.request_repaint();
+            crate::perf::background_notification(ctx);
             for artifact in prepared { let _ = fs::remove_file(artifact.path); }
         }
     }
