@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod activity;
+mod browse_cache;
 mod perf;
 #[cfg(windows)]
 mod tray;
@@ -36,6 +37,7 @@ struct LocalTab {
     address: String,
     filter: String,
     entries: Vec<Entry>,
+    loaded: bool,
     selected: BTreeSet<PathBuf>,
     anchor: Option<PathBuf>,
     error: Option<String>,
@@ -46,16 +48,24 @@ struct LocalTab {
 impl LocalTab {
     fn new(folder: PathBuf) -> Self {
         let mut tab = Self { address: folder.to_string_lossy().into_owned(), folder,
-            filter: String::new(), entries: vec![], selected: BTreeSet::new(), anchor: None, error: None,
+            filter: String::new(), entries: vec![], loaded: false, selected: BTreeSet::new(), anchor: None, error: None,
             expanded: BTreeSet::new(), tree_cache: HashMap::new(), roots: local_roots() };
         tab.expand_ancestors();
-        tab.refresh();
         tab
     }
     fn expand_ancestors(&mut self) {
         self.expanded.extend(self.folder.ancestors().skip(1).map(std::path::Path::to_path_buf));
         if let Some(root) = self.folder.ancestors().last() {
             if !self.roots.iter().any(|p| p == root) { self.roots.push(root.to_path_buf()); }
+        }
+    }
+    // A collapsed branch's expansion state is preserved, but its directory
+    // listings are no longer retained. Reopen lazily on the next expansion.
+    fn prune_tree_cache(&mut self) {
+        let expanded = &self.expanded;
+        self.tree_cache.retain(|path, _| path.ancestors().all(|p| expanded.contains(p)));
+        if self.tree_cache.capacity() > self.tree_cache.len().saturating_mul(2) + 16 {
+            self.tree_cache.shrink_to_fit();
         }
     }
     fn tree_rows(&mut self) -> Vec<(PathBuf, usize, bool)> {
@@ -95,6 +105,7 @@ impl LocalTab {
         self.refresh();
     }
     fn refresh(&mut self) {
+        self.loaded = true;
         self.tree_cache.remove(&self.folder);
         match fs::read_dir(&self.folder) {
             Ok(dir) => {
@@ -108,10 +119,12 @@ impl LocalTab {
                 }).collect();
                 self.entries.sort_by(|a, b| b.dir.cmp(&a.dir)
                     .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-                let present: HashSet<_> = self.entries.iter().map(|e| e.path.clone()).collect();
-                self.selected.retain(|p| present.contains(p));
+                if !self.selected.is_empty() {
+                    let present: HashSet<&std::path::Path> = self.entries.iter().map(|e| e.path.as_path()).collect();
+                    self.selected.retain(|p| present.contains(p.as_path()));
+                }
             }
-            Err(e) => { self.error = Some(e.to_string()); self.entries.clear(); self.selected.clear(); }
+            Err(e) => { self.error = Some(e.to_string()); self.entries = Vec::new(); self.selected.clear(); }
         }
     }
 }
@@ -163,20 +176,19 @@ struct RemoteTab {
     id: u64,
     chat: Option<i64>,
     destination: Option<Destination>,
-    export: Option<Export>,
+    export: Option<Arc<browse_cache::Snapshot>>,
     selected: BTreeSet<i64>,
     anchor: Option<i64>,
     filter: String,
     tree_filter: String,
     expanded: BTreeSet<i64>,
-    cache: HashMap<(i64, Option<i64>), Export>,
     auto_pending: bool,
 }
 impl RemoteTab {
     fn new(id: u64, location: RemoteLocation) -> Self {
         Self { id, chat: location.chat, destination: location.destination, export: None,
             selected: BTreeSet::new(), anchor: None, filter: String::new(), tree_filter: String::new(),
-            expanded: location.expanded.into_iter().collect(), cache: HashMap::new(), auto_pending: true }
+            expanded: location.expanded.into_iter().collect(), auto_pending: true }
     }
     fn location(&self) -> RemoteLocation {
         RemoteLocation { chat: self.chat, destination: self.destination.clone(), expanded: self.expanded.iter().copied().collect() }
@@ -184,10 +196,18 @@ impl RemoteTab {
     fn reset(&mut self) {
         *self = Self::new(self.id, RemoteLocation::default());
     }
-    fn choose(&mut self, destination: Destination) {
+    fn choose(&mut self, destination: Destination, cache: &mut browse_cache::RemoteCache) {
         self.chat = Some(destination.chat);
         self.expanded.insert(destination.chat);
-        self.export = if destination.pending_title.is_none() { self.cache.get(&(destination.chat, destination.topic)).cloned() } else { None };
+        let key = (destination.chat, destination.topic);
+        self.export = if destination.pending_title.is_some() {
+            None
+        } else {
+            cache.get(key).or_else(|| {
+                self.destination.as_ref().filter(|d| d.pending_title.is_none() && (d.chat, d.topic) == key)
+                    .and(self.export.clone())
+            })
+        };
         self.auto_pending = destination.pending_title.is_none() && self.export.is_none();
         self.destination = Some(destination);
         self.selected.clear();
@@ -272,13 +292,13 @@ fn apply_theme(ctx: &egui::Context, classic: bool) {
     });
 }
 
-fn select_row<T: Ord + Clone>(selected: &mut BTreeSet<T>, anchor: &mut Option<T>, ordered: &[T], value: &T, modifiers: egui::Modifiers) {
+fn select_row<'a, T: Ord + Clone + 'a>(selected: &mut BTreeSet<T>, anchor: &mut Option<T>, ordered: impl Iterator<Item = &'a T> + Clone, value: &T, modifiers: egui::Modifiers) {
     if modifiers.shift {
-        let a = anchor.as_ref().and_then(|a| ordered.iter().position(|v| v == a));
-        let b = ordered.iter().position(|v| v == value);
+        let a = anchor.as_ref().and_then(|a| ordered.clone().position(|v| v == a));
+        let b = ordered.clone().position(|v| v == value);
         if let (Some(a), Some(b)) = (a, b) {
             if !modifiers.ctrl && !modifiers.command { selected.clear(); }
-            selected.extend(ordered[a.min(b)..=a.max(b)].iter().cloned());
+            selected.extend(ordered.skip(a.min(b)).take(a.max(b) - a.min(b) + 1).cloned());
             return;
         }
     }
@@ -334,6 +354,7 @@ struct App {
     local_tabs: Vec<LocalTab>,
     local_active: usize,
     remote_tabs: Vec<RemoteTab>,
+    remote_cache: browse_cache::RemoteCache,
     remote_active: usize,
     next_tab: u64,
     chats: Vec<Chat>,
@@ -405,7 +426,7 @@ impl App {
         Self {
             #[cfg(windows)]
             tray,
-            store, state, local_tabs, local_active: 0, remote_tabs,
+            store, state, local_tabs, local_active: 0, remote_tabs, remote_cache: browse_cache::RemoteCache::default(),
             remote_active: 0, next_tab, chats: vec![], tx, rx, active: None, active_job: None,
             cancel: None, read_tx, read_rx, read_active: None, read_waiting: false, encoding: None, catalog_progress: None, read_cancel: None, stopping_transfer: false, progress: TransferProgress::default(), running: false, log: activity::ActivityLog::default(), perf: perf::Monitor::default(), notice: "Choose Settings to configure executables; then connect to Telegram.".into(),
             settings_open: false, draft, focused: 0, drag: None, create_topic: None, tree_fraction: [0.35, 0.35], queue_visible: true, local_edit: None, drop_target: None }
@@ -529,6 +550,7 @@ impl App {
                         None
                     } else {
                         self.active = None;
+                        self.progress = TransferProgress::default();
                         self.encoding = None;
                         self.catalog_progress = None;
                         self.cancel = None;
@@ -538,6 +560,9 @@ impl App {
                     match result {
                         Ok(Outcome::Chats(chats)) => {
                             self.chats = chats;
+                            let chats = &self.chats;
+                            self.remote_cache.retain(|(id, topic)| chats.iter().any(|c| c.id == id &&
+                                match topic { Some(t) => c.topics.iter().any(|x| x.id == t), None => c.topics.is_empty() }));
                             // Retain existing tabs, but never keep a stale destination that disappeared.
                             for tab in &mut self.remote_tabs {
                                 let Some(id) = tab.chat else { continue; };
@@ -557,13 +582,22 @@ impl App {
                         }
                         Ok(Outcome::Files { tab, target, export }) => {
                             let n = export.messages.len();
-                            if let Some(t) = self.remote_tabs.iter_mut().find(|t| t.id == tab) {
-                                if t.cache.len() >= 8 { t.cache.clear(); }
-                                t.cache.insert((target.chat, target.topic), export.clone());
-                                if t.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.topic == target.topic && d.pending_title.is_none()) {
-                                    t.export = Some(export);
-                                    t.selected.clear(); t.anchor = None;
-                                    self.notice = format!("{n} media messages loaded.");
+                            if self.remote_tabs.iter().any(|t| t.id == tab) {
+                                let snapshot = self.remote_cache.insert((target.chat, target.topic), export);
+                                // All open views of this exact location share the new snapshot.
+                                // Preserve valid selections in other tabs; clear the requester.
+                                for t in &mut self.remote_tabs {
+                                    if !t.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.topic == target.topic && d.pending_title.is_none()) { continue; }
+                                    if t.id == tab {
+                                        t.selected.clear(); t.anchor = None;
+                                        self.notice = format!("{n} media messages loaded.");
+                                    } else if !t.selected.is_empty() || t.anchor.is_some() {
+                                        let present: HashSet<_> = snapshot.messages.iter().map(|m| m.id).collect();
+                                        t.selected.retain(|id| present.contains(id));
+                                        if t.anchor.is_some_and(|id| !present.contains(&id)) { t.anchor = None; }
+                                    }
+                                    t.export = Some(Arc::clone(&snapshot));
+                                    t.auto_pending = false;
                                 }
                             }
                         }
@@ -594,7 +628,7 @@ impl App {
                             if session.as_ref() == Some(&self.state.settings.namespace) {
                                 for tab in &mut self.remote_tabs {
                                     if tab.destination.as_ref().is_some_and(|d| d.chat == target.chat && d.pending_title == target.pending_title) {
-                                        tab.choose(resolved.clone());
+                                        tab.choose(resolved.clone(), &mut self.remote_cache);
                                     }
                                 }
                             }
@@ -611,7 +645,7 @@ impl App {
                             if self.persist() {
                                 if let Err(e) = upload::cleanup(id) { self.append_log(&format!("Checkpoint cleanup: {e}\n")); }
                             }
-                            for tab in &mut self.local_tabs { tab.refresh(); }
+                            for tab in &mut self.local_tabs { if tab.loaded { tab.refresh(); } }
                         }
                         Err(error) => {
                             if !read { self.running = false; }
@@ -854,6 +888,7 @@ impl App {
         let mut jobs = vec![];
         {
             let tab = &mut self.local_tabs[self.local_active];
+            if !tab.loaded { tab.refresh(); }
             ui.horizontal(|ui| {
                 if ui.button("Up").clicked() {
                     if let Some(parent) = tab.folder.parent().map(std::path::Path::to_path_buf) { tab.navigate(parent); dirty = true; }
@@ -861,7 +896,7 @@ impl App {
                 if ui.button("Open folder…").clicked() {
                     if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).pick_folder() { tab.navigate(folder); dirty = true; }
                 }
-                if ui.button("Refresh").clicked() { tab.tree_cache.clear(); tab.refresh(); }
+                if ui.button("Refresh").clicked() { tab.tree_cache = HashMap::new(); tab.refresh(); }
                 if ui.button("New folder [F7]").clicked() || (self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F7))) {
                     self.local_edit = Some((tab.folder.clone(), None, String::new()));
                 }
@@ -895,7 +930,8 @@ impl App {
             });
             tree_resize(ui, &mut self.tree_fraction[pane], available);
             if let Some(path) = toggle {
-                if !tab.expanded.remove(&path) { tab.expanded.insert(path); }
+                if tab.expanded.remove(&path) { tab.prune_tree_cache(); }
+                else { tab.expanded.insert(path); }
                 dirty = true;
             }
             if let Some(path) = open { tab.navigate(path); dirty = true; }
@@ -914,10 +950,9 @@ impl App {
             let height = (ui.available_height() - 97.0).max(65.0);
             let mut navigate = None;
             let filter = tab.filter.to_lowercase();
-            let visible: Vec<_> = tab.entries.iter().filter(|e| e.name.to_lowercase().contains(&filter)).collect();
-            let ordered: Vec<_> = visible.iter().map(|e| e.path.clone()).collect();
+            let visible: Vec<_> = tab.entries.iter().filter(|e| filter.is_empty() || e.name.to_lowercase().contains(&filter)).collect();
             if self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A)) {
-                tab.selected = ordered.iter().cloned().collect();
+                tab.selected = visible.iter().map(|e| e.path.clone()).collect();
             }
             egui::ScrollArea::vertical().id_salt(("local-files", self.local_active)).max_height(height).auto_shrink([false, false])
                 .show_rows(ui, 25.0, visible.len(), |ui, row_range| {
@@ -931,7 +966,7 @@ impl App {
                         }
                         if row.clicked() {
                             self.focused = pane;
-                            select_row(&mut tab.selected, &mut tab.anchor, &ordered, &entry.path, ui.input(|i| i.modifiers));
+                            select_row(&mut tab.selected, &mut tab.anchor, visible.iter().map(|e| &e.path), &entry.path, ui.input(|i| i.modifiers));
                         }
                         if row.double_clicked() && entry.dir { navigate = Some(entry.path.clone()); }
                         if row.drag_started_by(egui::PointerButton::Primary) {
@@ -957,32 +992,33 @@ impl App {
                 });
             if let Some(path) = navigate { tab.navigate(path); dirty = true; }
             ui.separator();
-            let selected: Vec<PathBuf> = tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).map(|e| e.path.clone()).collect();
+            let selected: Vec<&Entry> = tab.entries.iter().filter(|e| tab.selected.contains(&e.path)).collect();
+            let selected_paths = || selected.iter().map(|e| e.path.clone()).collect::<Vec<_>>();
             let count = selected.len();
             if count == 1 && self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F2)) {
-                self.local_edit = Some((tab.folder.clone(), Some(selected[0].clone()), filename(&selected[0])));
+                self.local_edit = Some((tab.folder.clone(), Some(selected[0].path.clone()), selected[0].name.clone()));
             }
-            let has_dirs = selected.iter().any(|p| p.is_dir());
+            let has_dirs = selected.iter().any(|e| e.dir);
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(count > 0 && (destination.is_some() || matches!(&other, PanelTarget::Local(_))), egui::Button::new("Queue copy [F5]").fill(Color32::from_rgb(31, 92, 75))).clicked() || (count > 0 && self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| i.key_pressed(egui::Key::F5))) {
-                    dropped = Some(DropItems::Local(selected.clone()));
+                    dropped = Some(DropItems::Local(selected_paths()));
                 }
                 ui.menu_button("More actions…", |ui| {
                     if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Transfer originals")).clicked() {
-                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected.clone(), to, false, settings.recursive)); }
+                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected_paths(), to, false, settings.recursive)); }
                         ui.close_menu();
                     }
                     if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Convert & transfer")).on_hover_text("Original FLAC + new MP3; no online enrichment or ReplayGain calculation. Other files are transferred unchanged. If both same-name FLAC and MP3 are selected, the MP3 is regenerated.").clicked() {
-                        if let Some(to) = destination.clone() { jobs.push(Action::ConvertUpload { roots: selected.clone(), to, recursive: settings.recursive }); }
+                        if let Some(to) = destination.clone() { jobs.push(Action::ConvertUpload { roots: selected_paths(), to, recursive: settings.recursive }); }
                         ui.close_menu();
                     }
                     if ui.add_enabled(count > 0 && destination.is_some(), egui::Button::new("Enrich, convert & transfer")).on_hover_text("Find missing tags, artwork and lyrics; prepare validated audio variants with configured ReplayGain.").clicked() {
-                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected.clone(), to, true, settings.recursive)); }
+                        if let Some(to) = destination.clone() { jobs.extend(plan_upload(selected_paths(), to, true, settings.recursive)); }
                         ui.close_menu();
                     }
                     if ui.add_enabled(count == 1 && has_dirs && forum.is_some(), egui::Button::new("Queue folder → topics (originals)")).clicked() {
                         if let Some(to) = forum.clone() {
-                            let root = selected[0].clone();
+                            let root = selected[0].path.clone();
                             let confirm = rfd::MessageDialog::new().set_title("Create topics and send files?")
                                 .set_description(format!("Create or reuse one topic per subfolder of {} in {}. This sends original files, without musical enrichment.", root.display(), to.label))
                                 .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
@@ -991,25 +1027,25 @@ impl App {
                         ui.close_menu();
                     }
                     if ui.add_enabled(count > 0 && !has_dirs, egui::Button::new("Inspect with FFprobe")).clicked() {
-                        jobs.extend(selected.iter().cloned().map(|file| Action::Probe { file }));
+                        jobs.extend(selected_paths().into_iter().map(|file| Action::Probe { file }));
                         ui.close_menu();
                     }
-                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|p| is_music(p)), egui::Button::new("Enrich copies locally")).clicked() {
+                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|e| is_music(&e.path)), egui::Button::new("Enrich copies locally")).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose enriched music output folder").pick_folder() {
-                            jobs.extend(music_sources(selected.clone()).into_iter().map(|file| Action::Enrich { file, folder: folder.clone() }));
+                            jobs.extend(music_sources(selected_paths()).into_iter().map(|file| Action::Enrich { file, folder: folder.clone() }));
                         }
                         ui.close_menu();
                     }
-                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|p| is_music(p)), egui::Button::new("Enrich originals in place…")).clicked() {
+                    if ui.add_enabled(count > 0 && !has_dirs && selected.iter().all(|e| is_music(&e.path)), egui::Button::new("Enrich originals in place…")).clicked() {
                         let yes = rfd::MessageDialog::new().set_title("Replace original audio metadata?")
                             .set_description("Validated enriched copies will replace the selected original files. FLAC audio will not be re-encoded; a new MP3 companion is created. Existing companions are never overwritten. A recovery backup is retained if replacement fails. Close other editors before starting.")
                             .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
-                        if yes { jobs.extend(music_sources(selected.clone()).into_iter().map(|file| Action::EnrichInPlace { file })); }
+                        if yes { jobs.extend(music_sources(selected_paths()).into_iter().map(|file| Action::EnrichInPlace { file })); }
                         ui.close_menu();
                     }
-                    if ui.add_enabled(count > 0 && selected.iter().all(|p| is_flac(p)), egui::Button::new(format!("MP3 only · {} kbps", settings.bitrate))).clicked() {
+                    if ui.add_enabled(count > 0 && selected.iter().all(|e| is_flac(&e.path)), egui::Button::new(format!("MP3 only · {} kbps", settings.bitrate))).clicked() {
                         if let Some(folder) = rfd::FileDialog::new().set_directory(&tab.folder).set_title("Choose MP3 output folder").pick_folder() {
-                            jobs.extend(selected.iter().cloned().map(|file| Action::Convert { file, folder: folder.clone() }));
+                            jobs.extend(selected_paths().into_iter().map(|file| Action::Convert { file, folder: folder.clone() }));
                         }
                         ui.close_menu();
                     }
@@ -1109,7 +1145,7 @@ impl App {
             tab.chat = Some(chat); tab.destination = None; tab.export = None; tab.selected.clear();
             tab.expanded.insert(chat); tab.auto_pending = false; dirty = true;
         }
-        if let Some(destination) = choice { tab.choose(destination); dirty = true; }
+        if let Some(destination) = choice { tab.choose(destination, &mut self.remote_cache); dirty = true; }
 
         let current_forum = tab.chat.and_then(|id| self.chats.iter().find(|c| c.id == id && !c.topics.is_empty())).map(|c| c.id);
         if let Some(chat) = current_forum {
@@ -1127,7 +1163,7 @@ impl App {
                     self.drop_target = Some((pane, PanelTarget::Telegram(to.clone())));
                 }
                 if row.clicked() {
-                    tab.choose(to); dirty = true;
+                    tab.choose(to, &mut self.remote_cache); dirty = true;
                 }
             }
         }
@@ -1154,10 +1190,9 @@ impl App {
             let height = (ui.available_height() - 61.0).max(60.0);
             if let Some(export) = &tab.export {
                 let filter = tab.filter.to_lowercase();
-                let files: Vec<_> = export.messages.iter().filter(|m| m.file.to_lowercase().contains(&filter)).collect();
-                let ordered: Vec<_> = files.iter().map(|m| m.id).collect();
+                let files: Vec<_> = export.messages.iter().filter(|m| filter.is_empty() || m.file.to_lowercase().contains(&filter)).collect();
                 if self.focused == pane && !ui.ctx().wants_keyboard_input() && self.create_topic.is_none() && self.local_edit.is_none() && ui.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::A)) {
-                    tab.selected = ordered.iter().copied().collect();
+                    tab.selected = files.iter().map(|m| m.id).collect();
                 }
                 egui::ScrollArea::vertical().id_salt(("remote-files", tab.id)).max_height(height).auto_shrink([false, false])
                     .show_rows(ui, 25.0, files.len(), |ui, range| {
@@ -1166,7 +1201,7 @@ impl App {
                             let row = file_row(ui, &file.file, &format!("#{}", file.id), false, tab.selected.contains(&file.id));
                             if row.clicked() {
                                 self.focused = pane;
-                                select_row(&mut tab.selected, &mut tab.anchor, &ordered, &file.id, ui.input(|i| i.modifiers));
+                                select_row(&mut tab.selected, &mut tab.anchor, files.iter().map(|m| &m.id), &file.id, ui.input(|i| i.modifiers));
                             }
                             if row.drag_started_by(egui::PointerButton::Primary) {
                                 self.focused = pane;
@@ -1289,7 +1324,7 @@ impl App {
                 rename_no_replace(&source, &target)
             } else { fs::create_dir(&target) };
             match result {
-                Ok(()) => { self.notice = format!("Updated {}", target.display()); for t in &mut self.local_tabs { t.tree_cache.clear(); t.refresh(); } }
+                Ok(()) => { self.notice = format!("Updated {}", target.display()); for t in &mut self.local_tabs { t.tree_cache = HashMap::new(); if t.loaded { t.refresh(); } } }
                 Err(e) => self.notice = format!("Local operation failed: {e}"),
             }
         } else if open { self.local_edit = Some((folder, source, name)); }
@@ -1327,7 +1362,7 @@ impl App {
                         }
                     }
                 }
-                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == index) { tab.choose(to.clone()); }
+                if let Some(tab) = self.remote_tabs.iter_mut().find(|t| t.id == index) { tab.choose(to.clone(), &mut self.remote_cache); }
                 if to.pending_title.is_some() && !self.state.jobs.iter().any(|j| j.status != Status::Done &&
                     j.settings.namespace == self.state.settings.namespace && matches!(&j.action, Action::CreateTopic { to: d } if d == &to)) {
                     let dependent = self.state.jobs.iter().position(|j| j.status == Status::Pending && j.settings.namespace == self.state.settings.namespace &&
@@ -1368,6 +1403,7 @@ impl App {
                 if ui.button("Clear completed").clicked() {
                     let done = self.state.jobs.iter().filter(|j| j.status == Status::Done).map(|j| j.id).collect::<Vec<_>>();
                     self.state.jobs.retain(|j| j.status != Status::Done);
+                    self.state.jobs.shrink_to_fit();
                     if self.persist() { for id in done { let _ = upload::cleanup(id); } }
                 }
             });
@@ -1490,6 +1526,7 @@ impl App {
                         .set_buttons(rfd::MessageButtons::YesNo).show() == rfd::MessageDialogResult::Yes;
                     if remove {
                         self.state.jobs.retain(|j| j.id != id || j.status == Status::Running);
+                        if self.state.jobs.capacity() > self.state.jobs.len().saturating_mul(2) + 16 { self.state.jobs.shrink_to_fit(); }
                         if self.persist() { if let Err(e) = upload::cleanup(id) { self.append_log(&format!("Checkpoint cleanup: {e}\n")); } }
                     }
                 }
@@ -1616,9 +1653,12 @@ impl App {
         if apply {
             self.draft.normalize();
             let reset = self.state.settings.namespace != self.draft.namespace || self.state.settings.browse_namespace != self.draft.browse_namespace || self.state.settings.tdl != self.draft.tdl;
+            if reset || self.state.settings.recent_limit != self.draft.recent_limit {
+                self.remote_cache.clear();
+            }
             self.state.settings = self.draft.clone();
             if reset {
-                self.chats.clear();
+                self.chats = Vec::new();
                 self.create_topic = None;
                 for tab in &mut self.remote_tabs { tab.reset(); }
             }
@@ -1688,13 +1728,53 @@ impl eframe::App for App {
         self.topic_window(ctx);
         self.local_edit_window(ctx);
         if self.settings_open { self.settings_window(ctx); }
-        self.perf.window(ctx);
+        if self.perf.window(ctx) {
+            ctx.copy_text(self.perf.memory_report(&self.memory_breakdown()));
+        }
         self.tick_queue(ctx);
         self.finish_frame(ctx, frame, started, backlog, false);
     }
 }
 
 impl App {
+    fn memory_breakdown(&self) -> String {
+        use std::mem::size_of;
+        let mut local_entries = 0;
+        let mut local_bytes = 0;
+        let mut tree_dirs = 0;
+        let mut tree_children = 0;
+        let mut tree_bytes = 0;
+        for tab in &self.local_tabs {
+            local_entries += tab.entries.len();
+            local_bytes += tab.entries.capacity() * size_of::<Entry>()
+                + tab.entries.iter().map(|e| e.path.capacity() + e.name.capacity()).sum::<usize>();
+            tree_dirs += tab.tree_cache.len();
+            tree_bytes += tab.tree_cache.capacity() * size_of::<(PathBuf, Vec<PathBuf>)>();
+            for (path, children) in &tab.tree_cache {
+                tree_children += children.len();
+                tree_bytes += path.capacity() + children.capacity() * size_of::<PathBuf>()
+                    + children.iter().map(|p| p.capacity()).sum::<usize>();
+            }
+        }
+        let mut unique = HashSet::new();
+        let mut remote_bytes = 0;
+        let mut remote_rows = 0;
+        for snapshot in self.remote_cache.snapshots().chain(self.remote_tabs.iter().filter_map(|t| t.export.as_ref())) {
+            if unique.insert(Arc::as_ptr(snapshot)) {
+                remote_bytes += snapshot.estimated_bytes;
+                remote_rows += snapshot.messages.len();
+            }
+        }
+        let b = |n: usize| bytes(n as u64);
+        format!("Local tabs: {} ({} loaded) | {} entries | list estimate {}\nLocal tree: {} cached directories / {} child paths | estimate {}\nTelegram: {} tabs | {} unique snapshots / {} messages | estimate {}\nShared history: {} lists / {} estimated (budget {}; open tabs can pin extra)\nQueue: {} jobs / {} music reports | {} allocated job slots | {} progress rows\nActivity: {} retained / {} allocated (text + line index)",
+            self.local_tabs.len(), self.local_tabs.iter().filter(|t| t.loaded).count(),
+            local_entries, b(local_bytes), tree_dirs, tree_children, b(tree_bytes),
+            self.remote_tabs.len(), unique.len(), remote_rows, b(remote_bytes),
+            self.remote_cache.len(), b(self.remote_cache.estimated_bytes()), b(browse_cache::BUDGET),
+            self.state.jobs.len(), self.state.jobs.iter().map(|j| j.music_reports.len()).sum::<usize>(),
+            self.state.jobs.capacity(), self.progress.files.len(), b(self.log.text().len()), b(self.log.allocated_bytes()))
+    }
+
     fn finish_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame, started: Instant, backlog: bool, minimized: bool) {
         let busy = self.busy();
         perf::schedule(ctx, busy, backlog, minimized, self.perf.recording);
@@ -1768,16 +1848,36 @@ mod browser_tests {
     }
 
     #[test]
+    fn local_tabs_load_lazily_and_collapsed_branches_release_cached_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_path_buf();
+        let child = root.join("child");
+        std::fs::create_dir(&child).unwrap();
+        let mut tab = LocalTab::new(root.clone());
+        assert!(!tab.loaded && tab.entries.is_empty());
+        tab.refresh();
+        assert!(tab.loaded && tab.entries.iter().any(|e| e.path == child));
+        tab.expanded.insert(root.clone());
+        tab.expanded.insert(child.clone());
+        tab.tree_cache.insert(root.clone(), vec![child.clone()]);
+        tab.tree_cache.insert(child.clone(), vec![]);
+        tab.expanded.remove(&root);
+        tab.prune_tree_cache();
+        assert!(tab.tree_cache.is_empty());
+        assert!(tab.expanded.contains(&child)); // reopening restores expansion
+    }
+
+    #[test]
     fn explorer_selection_ranges_and_toggle() {
         let mut selected = BTreeSet::new();
         let mut anchor = None;
         let rows = [1, 2, 3, 4, 5];
-        select_row(&mut selected, &mut anchor, &rows, &2, egui::Modifiers::NONE);
-        select_row(&mut selected, &mut anchor, &rows, &4, egui::Modifiers { shift: true, ..Default::default() });
+        select_row(&mut selected, &mut anchor, rows.iter(), &2, egui::Modifiers::NONE);
+        select_row(&mut selected, &mut anchor, rows.iter(), &4, egui::Modifiers { shift: true, ..Default::default() });
         assert_eq!(selected, BTreeSet::from([2, 3, 4]));
-        select_row(&mut selected, &mut anchor, &rows, &3, egui::Modifiers { ctrl: true, ..Default::default() });
+        select_row(&mut selected, &mut anchor, rows.iter(), &3, egui::Modifiers { ctrl: true, ..Default::default() });
         assert_eq!(selected, BTreeSet::from([2, 4]));
-        select_row(&mut selected, &mut anchor, &rows, &5, egui::Modifiers::NONE);
+        select_row(&mut selected, &mut anchor, rows.iter(), &5, egui::Modifiers::NONE);
         assert_eq!(selected, BTreeSet::from([5]));
     }
 }

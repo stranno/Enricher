@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.11
+
+- Share immutable Telegram media snapshots across tabs; use one eight-list, approximately 4 MiB LRU history, retaining open-tab lists independently.
+- Load local tabs on first display and release directory caches below collapsed branches. Avoid full-list path cloning for selection, and release completed transfer progress and cleared job/log allocations.
+- Stream TDL export and saved state JSON from buffered readers instead of retaining a second full input buffer.
+- Add an on-demand memory snapshot in DBG with process working set/private commit, browser cache estimates, queue counts and log/diagnostic allocations.
+
 ## 0.1.10
 
 - Add an optional persisted Windows notification-area minimize mode, accessible during transfers, with click-to-restore and a native context menu.

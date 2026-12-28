@@ -568,7 +568,7 @@ fn execute(work: Work, tx: &Sender<Event>, ctx: &eframe::egui::Context, cancel: 
             c.args(["chat", "export", "-T", "last", "-i", &settings.recent_limit.to_string(), "-o"]).arg(&path);
             target_args(&mut c, &target);
             query(&mut c, &settings, tx, ctx, cancel, false)?;
-            let mut export: Export = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
+            let mut export: Export = serde_json::from_reader(std::io::BufReader::new(fs::File::open(path).map_err(|e| e.to_string())?))
                 .map_err(|e| format!("TDL export JSON: {e}"))?;
             export.messages.retain(|m| !m.file.is_empty() && m.id > 0);
             if export.id != target.chat { return Err("Export chat ID does not match the selected chat".into()); }

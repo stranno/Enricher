@@ -15,20 +15,30 @@ pub struct ActivityLog {
 impl ActivityLog {
     pub fn append(&mut self, message: &str) {
         if message.is_empty() { return; }
-        self.text.push_str(message);
-        if self.text.len() > LIMIT {
-            let mut start = self.text.len() - LIMIT;
+        // Evict before appending. A single huge tool report must not grow
+        // the retained String to the size of that report and keep its capacity.
+        if message.len() >= LIMIT {
+            let mut start = message.len() - LIMIT;
+            while !message.is_char_boundary(start) { start += 1; }
+            self.text.clear();
+            self.text.push_str(&message[start..]);
+        } else {
+            let mut start = (self.text.len() + message.len()).saturating_sub(LIMIT);
             while !self.text.is_char_boundary(start) { start += 1; }
-            self.text.drain(..start);
+            if start != 0 { self.text.drain(..start); }
+            self.text.push_str(message);
         }
         self.dirty = true;
     }
     pub fn text(&self) -> &str { &self.text }
     pub fn clear(&mut self) {
-        self.text.clear();
-        self.ranges.clear();
+        self.text = String::new();
+        self.ranges = Vec::new();
         self.max_chars = 0;
         self.dirty = false;
+    }
+    pub fn allocated_bytes(&self) -> usize {
+        self.text.capacity() + self.ranges.capacity() * std::mem::size_of::<Range<usize>>()
     }
     fn index(&mut self) {
         if !self.dirty { return; }
@@ -41,6 +51,9 @@ impl ActivityLog {
             self.ranges.push(offset..offset + line.len());
             self.max_chars = self.max_chars.max(line.chars().count());
             offset += chunk.len();
+        }
+        if self.ranges.capacity() > self.ranges.len().saturating_mul(2) + 128 {
+            self.ranges.shrink_to_fit();
         }
         self.dirty = false;
     }
@@ -90,5 +103,24 @@ mod tests {
         log.index();
         assert!(log.text().len() <= LIMIT);
         for r in &log.ranges { assert!(log.text.is_char_boundary(r.start) && log.text.is_char_boundary(r.end)); }
+        assert!(log.text.capacity() <= 2 * LIMIT);
+        log.clear();
+        assert_eq!(log.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn pre_eviction_matches_previous_utf8_tail_semantics() {
+        let chunks = ["old\n".repeat(LIMIT / 5), "🎵".repeat(LIMIT / 7), "éx\n".repeat(LIMIT)];
+        let mut log = ActivityLog::default();
+        let mut reference = String::new();
+        for chunk in chunks {
+            reference.push_str(&chunk);
+            let mut start = reference.len().saturating_sub(LIMIT);
+            while !reference.is_char_boundary(start) { start += 1; }
+            reference.drain(..start);
+            log.append(&chunk);
+            assert_eq!(log.text(), reference);
+            assert!(log.text.capacity() <= 2 * LIMIT);
+        }
     }
 }

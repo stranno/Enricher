@@ -259,9 +259,9 @@ impl Store {
     }
     pub fn load(&self) -> Result<State, String> {
         let path = self.root.join("state.json");
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let mut s: State = serde_json::from_slice(&bytes)
+        match File::open(&path) {
+            Ok(file) => {
+                let mut s: State = serde_json::from_reader(io::BufReader::new(file))
                     .map_err(|e| format!("Cannot read {}: {e}. Original left unchanged.", path.display()))?;
                 s.settings.normalize();
                 if s.local_paths.is_empty() { s.local_paths = State::default().local_paths; }

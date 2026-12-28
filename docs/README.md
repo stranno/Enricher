@@ -2,7 +2,7 @@
 
 A lightweight native desktop workspace for organizing personal Telegram media libraries, designed alongside Replay and Relay. Windows x64 is the initial target.
 
-## Current version (0.1.10, experimental)
+## Current version (0.1.11, experimental)
 
 - Two-pane local/Telegram explorer with independent local or Telegram tabs on either side, persistent expandable trees, breadcrumb navigation, Explorer-style selection and drag-to-queue. Classic navy/mint/amber colors and embedded VGA font; the older dark color scheme remains selectable.
 - Browse channels and groups through the existing TDL login; select exact forum topics by ID.
@@ -115,6 +115,19 @@ available. Explorer restarts trigger icon recovery. The tray uses native
 Windows APIs, without another rendering loop or a tray worker thread.
 
 ### UI performance diagnostics
+
+**Memory snapshot**: open **DBG → Copy memory snapshot** to copy a one-off
+report without starting performance recording. It includes process working set
+and private commit, local directory/entry estimates, unique Telegram snapshots,
+queue counts, Activity and DBG buffer allocations. Browser sizes are estimates,
+not total heap or GPU memory. The shared Telegram browsing history holds at
+most eight recent lists and an estimated 4 MiB; open tabs can retain additional
+lists, and a cache miss reloads via the normal browse policy. Refreshing a
+location updates other open tabs at that location. Local tabs load on first
+display and collapsed tree branches release their cached listings, which are
+read again when expanded. Cache eviction never changes queued work or durable
+upload confirmations.
+
 
 Enricher uses a static busy indicator and updates background progress at about
 5 Hz (1 Hz while minimized, when the platform delivers updates). Mouse and

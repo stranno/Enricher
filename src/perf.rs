@@ -266,8 +266,21 @@ impl Monitor {
         text
     }
 
-    pub fn window(&mut self, ctx: &egui::Context) {
-        if !self.open { return; }
+    pub fn memory_report(&self, breakdown: &str) -> String {
+        let process = process_sample();
+        let buffers = self.history.capacity() * std::mem::size_of::<String>()
+            + self.history.iter().map(|s| s.capacity()).sum::<usize>()
+            + (self.durations.capacity() + self.frame_cpu.capacity()) * std::mem::size_of::<f32>();
+        format!("ENRICHER {} | memory DBG\nProcess working set: {} | private commit: {}\n{}\nDBG allocated buffers: {} | {} recorded samples\nEstimates cover selected application structures only; not allocator overhead, egui, fonts, driver or child processes. Do not sum them to infer total process RAM.",
+            env!("CARGO_PKG_VERSION"), memory_text(process.working_set),
+            memory_text(process.private_bytes), breakdown, crate::model::bytes(buffers as u64), self.history.len())
+    }
+
+    // True on an explicit snapshot request. The caller collects the more
+    // expensive browser/queue counters only then, not during every repaint.
+    pub fn window(&mut self, ctx: &egui::Context) -> bool {
+        if !self.open { return false; }
+        let mut memory = false;
         let mut open = self.open;
         egui::Window::new("UI performance / DBG").open(&mut open).default_width(620.0)
             .show(ctx, |ui| {
@@ -280,6 +293,8 @@ impl Monitor {
                     }
                     if self.recording && ui.button("Reset recording").clicked() { self.start(); }
                 });
+                if ui.button("Copy memory snapshot").clicked() { memory = true; }
+                ui.label("Memory snapshot does not require recording and adds no polling.");
                 ui.label("Recording adds a 1 Hz idle sample wake. Close this window to reduce its impact; recording continues.");
                 ui.label("2-second samples; up to 120 retained. UI updates are not GPU presentations. Use Windows Task Manager for GPU utilization.");
                 if let Some(sample) = self.history.back() {
@@ -290,6 +305,7 @@ impl Monitor {
                 }
             });
         self.open = open;
+        memory
     }
 }
 
